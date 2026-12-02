@@ -1,0 +1,31 @@
+[package]
+name = "bm-core"
+description = "BookmarkMaster core: importers, multimodal AI classifier (OpenRouter or Antigravity CLI), pipeline, clustering, monitoring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+tiktok-waf = ["mv-engine/tiktok-waf"]
+
+[dependencies]
+mv-engine = { path = "../mv-engine", default-features = false }
+tokio.workspace = true
+rusqlite.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+base64.workspace = true
+url.workspace = true
+zip.workspace = true
+dirs.workspace = true
+anyhow = "1"
+bytes = "1"
+notify = "6"
+keyring = { version = "3", features = ["windows-native"] }

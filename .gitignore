@@ -1,0 +1,36 @@
+/target
+**/*.rs.bk
+*.db
+*.db-wal
+*.db-shm
+crash.log
+cargo-check.log
+.env
+
+# Build artifacts & local tokens/exports
+*.exe
+*.pdb
+*.csv
+SHA256SUMS.txt
+chatgpt-auth.json
+chatgpt-auth.bin
+
+# Local downloaded media & private bookmark exports
+x/
+tiktok/
+instagram/
+whatsapp/
+youtube/
+facebook/
+threads/
+pinterest/
+media/
+*.zip
+*.mp4
+*.jpg
+*.jpeg
+*.png
+!crates/bm-app/assets/*.png
+*.webp
+*.opus
+*.m4a

@@ -1,0 +1,28 @@
+[package]
+name = "bm-app"
+description = "BookmarkMaster — Aplikasi Windows 100% Rust untuk klasifikasi & monitoring bookmark media sosial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bookmark-master"
+path = "src/main.rs"
+
+[features]
+default = []
+# Aktifkan anti-WAF TikTok (BoringSSL via wreq). Butuh NASM + LLVM (libclang) + CMake.
+tiktok-waf = ["bm-core/tiktok-waf"]
+
+[dependencies]
+bm-core = { path = "../bm-core", default-features = false }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = "0.31"
+tokio.workspace = true
+chrono.workspace = true
+rfd = "0.15"
+dirs.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

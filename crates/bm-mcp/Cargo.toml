@@ -1,0 +1,20 @@
+[package]
+name = "bm-mcp"
+description = "BookmarkMaster Second Brain MCP Server (100% Pure Rust, stdio JSON-RPC 2.0)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bookmark-master-mcp"
+path = "src/main.rs"
+
+[dependencies]
+bm-core = { path = "../bm-core", default-features = false }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
