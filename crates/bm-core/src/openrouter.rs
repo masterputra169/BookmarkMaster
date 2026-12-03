@@ -3,6 +3,7 @@
 //! Audio (`input_audio`), PDF (`file`), and Text.
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -10,6 +11,24 @@ use serde_json::{json, Value};
 pub const BASE: &str = "https://openrouter.ai/api/v1";
 const APP_REFERER: &str = "https://github.com/masterputra169/BookmarkMaster";
 const APP_TITLE: &str = "BookmarkMaster";
+
+static SHARED_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_http_client() -> reqwest::Client {
+    SHARED_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(16)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_nodelay(true)
+                .connect_timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(300))
+                .user_agent(concat!("BookmarkMaster/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("reqwest client")
+        })
+        .clone()
+}
 
 pub use crate::ai::{ApiError, ContentPart, ErrorKind, Usage};
 
@@ -42,14 +61,8 @@ impl OpenRouter {
     }
 
     pub fn with_base(api_key: &str, base: &str) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(300))
-            .user_agent(concat!("BookmarkMaster/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("reqwest client");
         Self {
-            http,
+            http: shared_http_client(),
             key: api_key.trim().to_string(),
             base: base.trim_end_matches('/').to_string(),
         }

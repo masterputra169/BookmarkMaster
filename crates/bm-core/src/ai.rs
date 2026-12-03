@@ -125,7 +125,11 @@ pub async fn encode_media(path: &Path, mime: &str) -> Result<ContentPart, ApiErr
     let bytes = tokio::fs::read(path).await.map_err(|e| {
         ApiError::new("Media", ErrorKind::Invalid, None, format!("baca {}: {e}", path.display()))
     })?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let b64 = tokio::task::spawn_blocking(move || {
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    })
+    .await
+    .map_err(|e| ApiError::new("Media", ErrorKind::Transient, None, format!("encode: {e}")))?;
 
     if mime.starts_with("image/") {
         return Ok(ContentPart::ImageDataUrl(format!("data:{mime};base64,{b64}")));
@@ -370,15 +374,16 @@ pub fn local_embedding(text: &str, dims: usize) -> Vec<f32> {
     let dims = dims.max(8);
     let mut v = vec![0.0f32; dims];
     let lower = text.to_lowercase();
-    let tokens: Vec<&str> = lower
+    let mut prev_tok: Option<&str> = None;
+    for tok in lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.chars().count() > 1)
-        .collect();
-    for (i, tok) in tokens.iter().enumerate() {
+    {
         add_feature(&mut v, tok, 1.0);
-        if let Some(next) = tokens.get(i + 1) {
-            add_feature(&mut v, &format!("{tok}\u{1f}{next}"), 0.5);
+        if let Some(prev) = prev_tok {
+            add_bigram_feature(&mut v, prev, tok, 0.5);
         }
+        prev_tok = Some(tok);
     }
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > 1e-9 {
@@ -393,6 +398,23 @@ fn add_feature(v: &mut [f32], feature: &str, weight: f32) {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in feature.as_bytes() {
         h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let idx = (h as usize) % v.len();
+    let sign = if h & (1 << 63) != 0 { -1.0 } else { 1.0 };
+    v[idx] += sign * weight;
+}
+
+fn add_bigram_feature(v: &mut [f32], a: &str, b: &str, weight: f32) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in a.as_bytes() {
+        h ^= *byte as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= 0x1f;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for byte in b.as_bytes() {
+        h ^= *byte as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     let idx = (h as usize) % v.len();

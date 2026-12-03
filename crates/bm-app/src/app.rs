@@ -70,10 +70,19 @@ pub struct BookmarkMasterApp {
     refresh_in_flight: Arc<std::sync::atomic::AtomicBool>,
     last_refresh_trigger: Instant,
     dirty: bool,
+    last_snapshot_filter: ItemFilter,
+    last_snapshot_log_level: Option<String>,
+    search_debounce_at: Option<Instant>,
+    card_heights: HashMap<i64, f32>,
+    card_heights_width: f32,
+    card_heights_lang: Lang,
+    card_heights_db_version: u64,
 
-    // Async image preview cache (decoded off-thread, uploaded lazily to GPU)
-    preview_cache: HashMap<String, PreviewState>,
+    // Async image preview cache (decoded off-thread with concurrency cap, bounded LRU GPU upload)
+    preview_cache: HashMap<String, (u64, PreviewState)>,
+    preview_tick: u64,
     pending_previews: Arc<Mutex<Vec<(String, Option<egui::ColorImage>)>>>,
+    decode_semaphore: Arc<tokio::sync::Semaphore>,
 
     // Async import/export/test states
     busy_import: Arc<std::sync::atomic::AtomicBool>,
@@ -106,8 +115,9 @@ pub struct BookmarkMasterApp {
     log_level_filter: Option<String>,
     group_log_alerts: bool,
 
-    // Settings editor draft (OpenRouter + Antigravity + MediaVault + X API + Obsidian)
+    // Settings editor draft + cached active copy (avoid per-frame Mutex clones)
     settings_tab: SettingsTab,
+    active_settings: Settings,
     draft_settings: Settings,
     draft_openrouter_key: String,
     key_has_saved: bool,
@@ -138,7 +148,8 @@ impl BookmarkMasterApp {
         let initial = Arc::new(core.build_ui_snapshot(&filter, None));
         let key_has_saved = secrets::openrouter_key().is_some();
 
-        Self {
+            let initial_ver = initial.db_version;
+            Self {
             core,
             _rt_guard: rt_guard,
             tab: Tab::Dashboard,
@@ -151,8 +162,17 @@ impl BookmarkMasterApp {
             refresh_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_refresh_trigger: Instant::now(),
             dirty: false,
+            last_snapshot_filter: filter.clone(),
+            last_snapshot_log_level: None,
+            search_debounce_at: None,
+            card_heights: HashMap::new(),
+            card_heights_width: 0.0,
+            card_heights_lang: lang,
+            card_heights_db_version: initial_ver,
             preview_cache: HashMap::new(),
+            preview_tick: 0,
             pending_previews: Arc::new(Mutex::new(Vec::new())),
+            decode_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             busy_import: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_toast: Arc::new(Mutex::new(None)),
             active_toast: None,
@@ -173,6 +193,7 @@ impl BookmarkMasterApp {
             log_level_filter: None,
             group_log_alerts: true,
             settings_tab: SettingsTab::Ai,
+            active_settings: settings.clone(),
             draft_settings: settings,
             draft_openrouter_key: String::new(),
             key_has_saved,
@@ -192,30 +213,42 @@ impl BookmarkMasterApp {
         });
     }
 
-    /// Triggers an off-thread SQLite snapshot refresh without ever stalling the UI thread.
+    /// Triggers an off-thread SQLite snapshot refresh only when DB version or filters change;
+    /// otherwise refreshes only lightweight in-memory monitor telemetry with zero SQLite queries.
     fn pump_background_state(&mut self, ctx: &egui::Context) {
         if let Some(snap) = self.pending_snapshot.lock().unwrap().take() {
             self.snapshot = snap;
         }
-        // Drain decoded image previews and upload to GPU textures (bounded cache)
+        // Drain decoded image previews and upload to GPU textures (bounded LRU cache)
         {
             let mut decoded = self.pending_previews.lock().unwrap();
             if !decoded.is_empty() {
-                if self.preview_cache.len() > 80 {
-                    self.preview_cache.clear();
+                if self.preview_cache.len() > 256 {
+                    let mut keys: Vec<(u64, String)> = self
+                        .preview_cache
+                        .iter()
+                        .filter(|(_, (_, st))| !matches!(st, PreviewState::Loading))
+                        .map(|(k, (tick, _))| (*tick, k.clone()))
+                        .collect();
+                    keys.sort_unstable_by_key(|(t, _)| *t);
+                    for (_, k) in keys.into_iter().take(64) {
+                        self.preview_cache.remove(&k);
+                    }
                 }
-                for (path, maybe_img) in decoded.drain(..) {
+                for (key, maybe_img) in decoded.drain(..) {
+                    self.preview_tick = self.preview_tick.wrapping_add(1);
+                    let tick = self.preview_tick;
                     match maybe_img {
                         Some(img) => {
                             let tex = ctx.load_texture(
-                                format!("preview:{path}"),
+                                format!("preview:{key}"),
                                 img,
                                 egui::TextureOptions::LINEAR,
                             );
-                            self.preview_cache.insert(path, PreviewState::Ready(tex));
+                            self.preview_cache.insert(key, (tick, PreviewState::Ready(tex)));
                         }
                         None => {
-                            self.preview_cache.insert(path, PreviewState::Failed);
+                            self.preview_cache.insert(key, (tick, PreviewState::Failed));
                         }
                     }
                 }
@@ -232,6 +265,14 @@ impl BookmarkMasterApp {
         if let Some(t) = &self.active_toast {
             if t.created.elapsed() > Duration::from_secs(5) {
                 self.active_toast = None;
+            }
+        }
+        if let Some(deadline) = self.search_debounce_at {
+            if Instant::now() >= deadline {
+                self.search_debounce_at = None;
+                self.dirty = true;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(60));
             }
         }
 
@@ -251,10 +292,34 @@ impl BookmarkMasterApp {
         if (self.dirty || self.last_refresh_trigger.elapsed() >= interval)
             && !self
                 .refresh_in_flight
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
+                .load(std::sync::atomic::Ordering::SeqCst)
         {
+            if !self.dirty
+                && self.core.db_version() == self.snapshot.db_version
+                && self.core.external_data_version() == self.snapshot.external_data_version
+                && chrono::Local::now().date_naive() == self.snapshot.snapshot_day
+                && self.filter == self.last_snapshot_filter
+                && self.log_level_filter == self.last_snapshot_log_level
+            {
+                let (mon, fc_run) = self.core.live_monitor();
+                let snap_mut = Arc::make_mut(&mut self.snapshot);
+                snap_mut.monitor = mon;
+                snap_mut.fact_checks_running = fc_run;
+                self.last_refresh_trigger = Instant::now();
+                return;
+            }
+
+            if self
+                .refresh_in_flight
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+
             self.dirty = false;
             self.last_refresh_trigger = Instant::now();
+            self.last_snapshot_filter = self.filter.clone();
+            self.last_snapshot_log_level = self.log_level_filter.clone();
             let core = Arc::clone(&self.core);
             let filter = self.filter.clone();
             let log_lvl = self.log_level_filter.clone();
@@ -311,7 +376,8 @@ impl BookmarkMasterApp {
         self.lang = next;
         let mut s = self.core.settings();
         s.ui_language = next.code().into();
-        let _ = self.core.update_settings(s);
+        let _ = self.core.update_settings(s.clone());
+        self.active_settings = s;
         self.draft_settings.ui_language = next.code().into();
     }
 
@@ -320,7 +386,9 @@ impl BookmarkMasterApp {
     fn apply_settings_draft(&mut self) -> bool {
         match self.core.update_settings(self.draft_settings.clone()) {
             Ok(()) => {
-                self.draft_settings = self.core.settings();
+                let saved = self.core.settings();
+                self.active_settings = saved.clone();
+                self.draft_settings = saved;
                 self.lang = Lang::from_code(&self.draft_settings.ui_language);
                 self.key_has_saved = secrets::openrouter_key().is_some();
                 self.dirty = true;
@@ -630,7 +698,8 @@ impl BookmarkMasterApp {
                     self.theme_applied = false;
                     let mut s = self.core.settings();
                     s.dark_mode = self.dark_mode;
-                    let _ = self.core.update_settings(s);
+                    let _ = self.core.update_settings(s.clone());
+                    self.active_settings = s;
                     self.draft_settings.dark_mode = self.dark_mode;
                 }
                 if !compact {
@@ -1224,7 +1293,7 @@ impl BookmarkMasterApp {
 
         // Quick-View Segmented Strip (Linear-style) + Contextual Batch Actions
         let mut changed = false;
-        let cur_set = self.core.settings();
+        let cur_set = self.active_settings.clone();
         let esc_model = active_escalation_model(&cur_set);
         let esc_short = short_model_label(&esc_model);
         let low_n = snap.low_confidence_count;
@@ -1269,7 +1338,9 @@ impl BookmarkMasterApp {
                     .changed()
                 {
                     self.filter.search = if q.is_empty() { None } else { Some(q) };
-                    changed = true;
+                    self.filter.offset = 0;
+                    self.filter.limit = 100;
+                    self.search_debounce_at = Some(Instant::now() + Duration::from_millis(120));
                 }
 
                 let cur_src = self.filter.source.clone().unwrap_or_default();
@@ -1364,6 +1435,7 @@ impl BookmarkMasterApp {
                     && theme::anim_button(ui, "flt_reset", lang.t("Reset", "Reset"), Some(Icon::Refresh), BtnVariant::Ghost, 28.0, true, false, p).clicked()
                 {
                     self.filter = ItemFilter { limit: 100, ..Default::default() };
+                    self.search_debounce_at = None;
                     changed = true;
                 }
             });
@@ -1768,14 +1840,24 @@ impl BookmarkMasterApp {
         selected_id: Option<i64>,
     ) {
         let lang = self.lang;
-        let threshold = self.core.settings().escalation_threshold;
+        let snap_ver = self.snapshot.db_version;
+        let threshold = self.active_settings.escalation_threshold;
         let scroll_out = ScrollArea::vertical()
             .id_salt("bm_list")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
                 let list_w = (ui.available_width() - 8.0).max(200.0);
                 ui.set_min_width(list_w);
                 ui.set_max_width(list_w);
+                if (list_w - self.card_heights_width).abs() > 6.0
+                    || lang != self.card_heights_lang
+                    || snap_ver != self.card_heights_db_version
+                {
+                    self.card_heights.clear();
+                    self.card_heights_width = list_w;
+                    self.card_heights_lang = lang;
+                    self.card_heights_db_version = snap_ver;
+                }
                 if items.is_empty() {
                     theme::full_width_card(ui, p, |ui| {
                         ui.label(RichText::new(lang.t("Tidak ada bookmark yang cocok dengan filter", "No bookmarks match the current filter")).font(theme::font_semibold(14.0)).color(p.text));
@@ -1784,7 +1866,16 @@ impl BookmarkMasterApp {
                     });
                     return;
                 }
+                let origin_y = ui.cursor().top();
                 for it in items {
+                    let local_y = ui.cursor().top() - origin_y;
+                    let est_h = self.card_heights.get(&it.id).copied().unwrap_or(108.0);
+                    if local_y + est_h < viewport.min.y - 260.0 || local_y > viewport.max.y + 260.0 {
+                        ui.allocate_space(Vec2::new(list_w, est_h));
+                        ui.add_space(8.0);
+                        continue;
+                    }
+
                     let is_sel = selected_id == Some(it.id);
                     let fill = if is_sel {
                         if p.dark { p.surface_hover } else { theme::with_alpha(p.accent, 14) }
@@ -1806,10 +1897,11 @@ impl BookmarkMasterApp {
                             color: Color32::from_rgba_unmultiplied(15, 23, 42, if is_sel { 22 } else { 12 }),
                         }
                     };
-                    let thumb_path = first_local_image(it);
+                    let thumb_path = first_local_image(it)
+                        .filter(|path| !self.is_preview_failed(path, 128));
                     let thumb_tex = thumb_path
                         .as_deref()
-                        .and_then(|path| self.ensure_image_preview(ui.ctx(), path));
+                        .and_then(|path| self.ensure_image_preview(ui.ctx(), path, 128));
 
                     let resp = egui::Frame::new()
                         .fill(fill)
@@ -1954,6 +2046,7 @@ impl BookmarkMasterApp {
                         })
                         .response
                         .interact(egui::Sense::click());
+                    self.card_heights.insert(it.id, resp.rect.height());
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -2048,19 +2141,40 @@ impl BookmarkMasterApp {
         }
     }
 
-    fn ensure_image_preview(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureId> {
-        match self.preview_cache.get(path) {
-            Some(PreviewState::Ready(tex)) => return Some(tex.id()),
-            Some(PreviewState::Loading | PreviewState::Failed) => return None,
-            None => {}
+    fn preview_key(path: &str, max_dim: u32) -> String {
+        format!("{max_dim}:{path}")
+    }
+
+    fn is_preview_failed(&self, path: &str, max_dim: u32) -> bool {
+        let key = Self::preview_key(path, max_dim);
+        matches!(self.preview_cache.get(&key), Some((_, PreviewState::Failed)))
+    }
+
+    fn ensure_image_preview(&mut self, ctx: &egui::Context, path: &str, max_dim: u32) -> Option<egui::TextureId> {
+        let key = Self::preview_key(path, max_dim);
+        self.preview_tick = self.preview_tick.wrapping_add(1);
+        let tick = self.preview_tick;
+        if let Some((entry_tick, state)) = self.preview_cache.get_mut(&key) {
+            *entry_tick = tick;
+            return match state {
+                PreviewState::Ready(tex) => Some(tex.id()),
+                PreviewState::Loading | PreviewState::Failed => None,
+            };
         }
-        self.preview_cache.insert(path.to_string(), PreviewState::Loading);
+        self.preview_cache.insert(key.clone(), (tick, PreviewState::Loading));
         let p_str = path.to_string();
         let slot = Arc::clone(&self.pending_previews);
+        let sem = Arc::clone(&self.decode_semaphore);
         let egui_ctx = ctx.clone();
-        self.core.runtime().spawn_blocking(move || {
-            let decoded = load_preview_color_image(&p_str);
-            slot.lock().unwrap().push((p_str, decoded));
+        self.core.runtime().spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            let decoded = tokio::task::spawn_blocking(move || load_preview_color_image(&p_str, max_dim))
+                .await
+                .ok()
+                .flatten();
+            slot.lock().unwrap().push((key, decoded));
             egui_ctx.request_repaint();
         });
         None
@@ -2169,8 +2283,8 @@ impl BookmarkMasterApp {
                                 }
                             }
                         }
-                        let cur_set = self.core.settings();
-                        let esc_model = active_escalation_model(&cur_set);
+                        let cur_set = &self.active_settings;
+                        let esc_model = active_escalation_model(cur_set);
                         let esc_short = short_model_label(&esc_model);
                         if theme::anim_button(
                             ui,
@@ -2280,14 +2394,18 @@ impl BookmarkMasterApp {
                                 ((max_w - 8.0) * 0.5).max(100.0)
                             };
                             for path in &image_paths {
-                                let _ = self.ensure_image_preview(&ctx, path);
-                                if let Some(PreviewState::Ready(tex)) = self.preview_cache.get(path) {
-                                    let sz = tex.size_vec2();
+                                let tid = self.ensure_image_preview(&ctx, path, 520);
+                                let cache_key = Self::preview_key(path, 520);
+                                if let Some(tid) = tid {
+                                    let sz = match self.preview_cache.get(&cache_key) {
+                                        Some((_, PreviewState::Ready(tex))) => tex.size_vec2(),
+                                        _ => Vec2::splat(200.0),
+                                    };
                                     let aspect = (sz.y / sz.x.max(1.0)).clamp(0.45, 1.45);
                                     let disp = Vec2::new(thumb_w, (thumb_w * aspect).min(240.0));
                                     let resp = ui
                                         .add(
-                                            egui::Image::new((tex.id(), disp))
+                                            egui::Image::new((tid, disp))
                                                 .corner_radius(CornerRadius::same(8))
                                                 .sense(egui::Sense::click()),
                                         )
@@ -2298,7 +2416,7 @@ impl BookmarkMasterApp {
                                     if resp.clicked() {
                                         open_path_in_explorer(path);
                                     }
-                                } else if matches!(self.preview_cache.get(path), Some(PreviewState::Loading)) {
+                                } else if matches!(self.preview_cache.get(&cache_key), Some((_, PreviewState::Loading))) {
                                     let (r, _) = ui.allocate_exact_size(Vec2::new(thumb_w, 90.0), egui::Sense::hover());
                                     ui.painter().rect_filled(r, CornerRadius::same(8), p.input_bg);
                                     theme::draw_spinner(ui.painter(), r.center(), 10.0, p.accent, ui.input(|i| i.time));
@@ -2677,6 +2795,7 @@ impl BookmarkMasterApp {
                         if !s.deep_brain_mode {
                             s.deep_brain_mode = true;
                             let _ = self.core.update_settings(s.clone());
+                            self.active_settings = s;
                             self.draft_settings.deep_brain_mode = true;
                         }
                         let n = self.core.queue_deep_reclassify(true, self.brain_category_scope.as_deref());
@@ -3030,7 +3149,9 @@ impl BookmarkMasterApp {
                     {
                         match self.core.update_settings(self.draft_settings.clone()) {
                             Ok(()) => {
-                                self.draft_settings = self.core.settings();
+                                let saved = self.core.settings();
+                                self.active_settings = saved.clone();
+                                self.draft_settings = saved;
                                 self.core.trigger_obsidian_sync();
                                 self.dirty = true;
                             }
@@ -4732,9 +4853,9 @@ impl BookmarkMasterApp {
                         egui::Grid::new("pipe_grid").num_columns(2).min_col_width(185.0).spacing([16.0, 12.0]).show(ui, |ui| {
                             ui.label(RichText::new(lang.t("Konkurensi worker & RPM:", "Workers & RPM limit:")).font(theme::font_regular(12.5)).color(p.text_secondary));
                             ui.horizontal_wrapped(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.draft_settings.fetch_workers).range(1..=4));
+                                ui.add(egui::DragValue::new(&mut self.draft_settings.fetch_workers).range(1..=8));
                                 ui.label(lang.t("unduh  •", "fetch  •"));
-                                ui.add(egui::DragValue::new(&mut self.draft_settings.classify_workers).range(1..=8));
+                                ui.add(egui::DragValue::new(&mut self.draft_settings.classify_workers).range(1..=12));
                                 ui.label(lang.t("AI  •  Maks RPM:", "AI  •  Max RPM:"));
                                 ui.add(egui::DragValue::new(&mut self.draft_settings.requests_per_minute).range(1..=500));
                             });
@@ -4906,19 +5027,20 @@ fn truncate_words(s: &str, max_chars: usize) -> String {
     format!("{slice}…")
 }
 
-/// Returns the first existing local image file for a bookmark, if any, for list thumbnails.
+/// Returns the first local image file path for a bookmark without doing per-frame disk `stat()`.
+/// Missing files are discovered lazily once off-thread when decoding thumbnails.
 fn first_local_image(it: &Item) -> Option<String> {
     it.local_media
         .iter()
-        .find(|p| bm_core::model::mime_for_path(p).starts_with("image/") && std::path::Path::new(p).is_file())
+        .find(|p| bm_core::model::mime_for_path(p).starts_with("image/"))
         .cloned()
 }
 
 /// Decodes and downscales a local image file off the UI thread for instant preview rendering.
-fn load_preview_color_image(path: &str) -> Option<egui::ColorImage> {
+fn load_preview_color_image(path: &str, max_dim: u32) -> Option<egui::ColorImage> {
     let img = image::open(path).ok()?;
-    let resized = if img.width() > 520 || img.height() > 520 {
-        img.thumbnail(520, 520)
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
     } else {
         img
     };

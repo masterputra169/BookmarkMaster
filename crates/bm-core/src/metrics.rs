@@ -198,6 +198,27 @@ impl Metrics {
         *self.cluster.lock().unwrap() = p;
     }
 
+    /// Atomically starts clustering if not already running; returns `false` when already in flight.
+    pub fn try_start_cluster(&self, p: ClusterProgress) -> bool {
+        let mut g = self.cluster.lock().unwrap();
+        if g.running {
+            return false;
+        }
+        *g = p;
+        true
+    }
+
+    pub fn finish_cluster_if_running(&self, err_msg: Option<String>) {
+        let mut g = self.cluster.lock().unwrap();
+        if g.running {
+            g.running = false;
+            g.phase.clear();
+            if err_msg.is_some() {
+                g.last_error = err_msg;
+            }
+        }
+    }
+
     pub fn set_x_sync(&self, p: XSyncProgress) {
         *self.x_sync.lock().unwrap() = p;
     }
@@ -208,6 +229,35 @@ impl Metrics {
 
     pub fn set_hoax_scan(&self, p: HoaxScanProgress) {
         *self.hoax_scan.lock().unwrap() = p;
+    }
+
+    /// Atomically starts hoax scan if not already running; returns `false` when already in flight.
+    pub fn try_start_hoax_scan(&self, p: HoaxScanProgress) -> bool {
+        let mut g = self.hoax_scan.lock().unwrap();
+        if g.running {
+            return false;
+        }
+        *g = p;
+        true
+    }
+
+    /// Monotonically advances hoax scan progress under the `hoax_scan` mutex.
+    pub fn advance_hoax_scan(&self, delta_done: usize, delta_suspicious: usize) {
+        let mut g = self.hoax_scan.lock().unwrap();
+        g.done = g.done.saturating_add(delta_done).min(g.total);
+        g.suspicious_found = g.suspicious_found.saturating_add(delta_suspicious);
+        g.status = format!(
+            "Memindai {}/{} bookmark ({} Curiga Hoaks ditemukan)...",
+            g.done, g.total, g.suspicious_found
+        );
+    }
+
+    pub fn finish_hoax_scan_if_running(&self, status: &str) {
+        let mut g = self.hoax_scan.lock().unwrap();
+        if g.running {
+            g.running = false;
+            g.status = status.to_string();
+        }
     }
 
     pub fn is_hoax_scan_running(&self) -> bool {
@@ -262,5 +312,53 @@ impl Metrics {
             hoax_scan: self.hoax_scan.lock().unwrap().clone(),
             last_banner: self.last_banner.lock().unwrap().clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hoax_scan_monotonic_and_single_flight_guards() {
+        let m = Metrics::new();
+        assert!(m.try_start_cluster(ClusterProgress {
+            running: true,
+            phase: "start".into(),
+            done: 0,
+            total: 10,
+            last_error: None,
+        }));
+        assert!(!m.try_start_cluster(ClusterProgress {
+            running: true,
+            phase: "dup".into(),
+            done: 0,
+            total: 10,
+            last_error: None,
+        }));
+        m.finish_cluster_if_running(Some("aborted".into()));
+        assert!(!m.snapshot().cluster.running);
+
+        assert!(m.try_start_hoax_scan(HoaxScanProgress {
+            running: true,
+            done: 0,
+            total: 20,
+            suspicious_found: 0,
+            status: "start".into(),
+        }));
+        assert!(!m.try_start_hoax_scan(HoaxScanProgress {
+            running: true,
+            done: 0,
+            total: 20,
+            suspicious_found: 0,
+            status: "dup".into(),
+        }));
+        m.advance_hoax_scan(15, 2);
+        m.advance_hoax_scan(15, 1);
+        let hs = m.snapshot().hoax_scan;
+        assert_eq!(hs.done, 20);
+        assert_eq!(hs.suspicious_found, 3);
+        m.finish_hoax_scan_if_running("stopped");
+        assert!(!m.snapshot().hoax_scan.running);
     }
 }

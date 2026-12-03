@@ -236,10 +236,12 @@ impl Fetcher {
             }
         };
 
-        // Poll mv_db until completion (timeout 5 minutes)
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+        // Poll mv_db until completion (60ms for first 5s, 180ms thereafter, timeout 5 minutes)
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(300);
         loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            let poll_ms = if start.elapsed() < Duration::from_secs(5) { 60 } else { 180 };
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
             let cur = self
                 .mv_db
                 .get_job(&job.id)

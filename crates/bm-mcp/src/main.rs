@@ -209,24 +209,26 @@ async fn call_tool(db: &Db, name: &str, args: &Value) -> Result<Value, (i32, Str
             let mut qvec: Option<Vec<f32>> = None;
             let mut mode = "keyword";
             let settings = db.load_settings();
-            // Same embedding space as the desktop app: OpenRouter when a key exists, otherwise the
-            // deterministic local hashed embedding (so semantic search also works offline / with Antigravity).
-            if let Ok((mut vecs, _)) = bm_core::ai::embed_texts(
-                &settings.embedding_model,
-                &[query.to_string()],
-                256,
-            )
-            .await
-            {
-                if let Some(mut v) = vecs.pop() {
-                    l2_normalize(&mut v);
-                    qvec = Some(v);
-                    mode = if secrets::openrouter_key().is_some() {
-                        "hybrid_semantic"
-                    } else {
-                        "hybrid_local"
-                    };
+            // Match the exact embedding vector space stored in SQLite so incompatible vectors
+            // (OpenRouter vs local-hash-v1) are never compared against each other.
+            if settings.embedding_space.starts_with("openrouter:") {
+                if let Some(key) = secrets::openrouter_key() {
+                    if let Ok((mut vecs, _)) = bm_core::openrouter::OpenRouter::new(&key)
+                        .embed_batch(&settings.embedding_model, &[query.to_string()], 256)
+                        .await
+                    {
+                        if let Some(mut v) = vecs.pop() {
+                            l2_normalize(&mut v);
+                            qvec = Some(v);
+                            mode = "hybrid_semantic";
+                        }
+                    }
                 }
+            } else {
+                let mut v = bm_core::ai::local_embedding(query, 256);
+                l2_normalize(&mut v);
+                qvec = Some(v);
+                mode = "hybrid_local";
             }
             let hits = db.hybrid_search(qvec.as_deref(), query, category, limit);
             let rows: Vec<Value> = hits
@@ -251,11 +253,17 @@ async fn call_tool(db: &Db, name: &str, args: &Value) -> Result<Value, (i32, Str
             let it = db
                 .get_item(id)
                 .ok_or_else(|| (-32602, format!("Bookmark #{id} tidak ditemukan")))?;
+            if it.quarantined {
+                return Err((
+                    -32602,
+                    format!("Bookmark #{id} sedang dikarantina (hoaks) dan dikecualikan dari MCP"),
+                ));
+            }
             Ok(item_to_brain_json(&it, true))
         }
         "list_categories" => {
             let cats: Vec<Value> = db
-                .list_categories()
+                .list_categories_unquarantined()
                 .into_iter()
                 .map(|c| {
                     json!({
@@ -294,7 +302,7 @@ async fn call_tool(db: &Db, name: &str, args: &Value) -> Result<Value, (i32, Str
 }
 
 fn build_stats_json(db: &Db) -> Value {
-    let st = db.stats();
+    let st = db.stats_unquarantined();
     json!({
         "total_bookmarks": st.total,
         "classified": st.by_status.get("done").copied().unwrap_or(0),

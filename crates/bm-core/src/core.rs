@@ -40,6 +40,9 @@ pub struct ImportSummary {
 /// Complete read-only snapshot built on a background thread so the GUI never stalls on SQLite I/O.
 #[derive(Debug, Clone)]
 pub struct UiSnapshot {
+    pub db_version: u64,
+    pub external_data_version: i64,
+    pub snapshot_day: chrono::NaiveDate,
     pub monitor: MonitorSnapshot,
     pub stats: Stats,
     pub usage_all: UsageTotals,
@@ -139,13 +142,13 @@ impl Core {
             obsidian_lock: Arc::new(Mutex::new(())),
         });
 
-        for worker_idx in 0..4 {
+        for worker_idx in 0..8 {
             let c = Arc::clone(&core);
             core.rt.spawn(async move {
                 c.fetch_worker_loop(worker_idx).await;
             });
         }
-        for worker_idx in 0..8 {
+        for worker_idx in 0..12 {
             let c = Arc::clone(&core);
             core.rt.spawn(async move {
                 c.classify_worker_loop(worker_idx).await;
@@ -468,13 +471,13 @@ impl Core {
             }
             let s = self.settings();
             if worker_idx >= s.fetch_workers {
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_millis(650)).await;
                 continue;
             }
             let Some(item) = self.db.claim_next(Status::Pending, Status::Fetching) else {
                 tokio::select! {
                     _ = self.wake_fetch.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
                     _ = rx.changed() => {}
                 }
                 continue;
@@ -539,7 +542,7 @@ impl Core {
             }
             let s = self.settings();
             if worker_idx >= s.classify_workers {
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_millis(650)).await;
                 continue;
             }
             if !self.ai_ready() {
@@ -554,7 +557,7 @@ impl Core {
             let Some(item) = self.db.claim_next(Status::Ready, Status::Classifying) else {
                 tokio::select! {
                     _ = self.wake_classify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
                     _ = rx.changed() => {}
                 }
                 continue;
@@ -662,6 +665,9 @@ impl Core {
                 }
                 Err(err) => match err.kind {
                     ErrorKind::Auth => {
+                        if let Some(fm) = forced_model {
+                            self.model_overrides.lock().unwrap().insert(item.id, fm);
+                        }
                         self.db.set_status(item.id, Status::Ready);
                         self.pause_pipeline();
                         let msg = format!(
@@ -691,6 +697,15 @@ impl Core {
     // ------------------------------------------------------------------ async actions for UI
 
     pub fn trigger_clustering(self: &Arc<Self>, forced_k: Option<usize>) {
+        if !self.metrics.try_start_cluster(ClusterProgress {
+            running: true,
+            phase: "Menyiapkan clustering...".into(),
+            done: 0,
+            total: 0,
+            last_error: None,
+        }) {
+            return;
+        }
         let Some(client) = self.ai_client() else {
             let s = self.settings();
             self.metrics.set_cluster(ClusterProgress {
@@ -702,8 +717,17 @@ impl Core {
             });
             return;
         };
+        struct ClusterGuard<'a>(&'a Metrics);
+        impl Drop for ClusterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.finish_cluster_if_running(Some(
+                    "Clustering terhenti tak terduga.".into(),
+                ));
+            }
+        }
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _guard = ClusterGuard(&core.metrics);
             let s = core.settings();
             match run_auto_clustering(&core.db, &core.metrics, &client, &s, forced_k).await {
                 Ok(ClusterSummary {
@@ -972,7 +996,26 @@ impl Core {
 
     // ------------------------------------------------------------------ query & snapshot helpers
 
+    pub fn db_version(&self) -> u64 {
+        self.db.version()
+    }
+
+    pub fn external_data_version(&self) -> i64 {
+        self.db.data_version()
+    }
+
+    pub fn live_monitor(&self) -> (MonitorSnapshot, usize) {
+        (
+            self.metrics.snapshot(),
+            self.fact_checks_running
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     pub fn build_ui_snapshot(&self, filter: &ItemFilter, log_level: Option<&str>) -> UiSnapshot {
+        let db_version = self.db.version();
+        let external_data_version = self.db.data_version();
+        let snapshot_day = chrono::Local::now().date_naive();
         let (items, items_total) = self.db.list_items(filter);
         let (failed_items, _) = self.db.list_items(&ItemFilter {
             status: Some("failed".into()),
@@ -980,7 +1023,12 @@ impl Core {
             ..Default::default()
         });
         let threshold = self.settings().escalation_threshold;
+        let (low_confidence_count, suspicious_count, unscreened_hoax_count) =
+            self.db.snapshot_triage_counts(threshold);
         UiSnapshot {
+            db_version,
+            external_data_version,
+            snapshot_day,
             monitor: self.metrics.snapshot(),
             stats: self.db.stats(),
             usage_all: self.usage_all_time(),
@@ -993,9 +1041,9 @@ impl Core {
             failed_items,
             failure_breakdown: self.db.failure_counts(),
             archived_breakdown: self.db.archived_failure_counts(),
-            low_confidence_count: self.db.count_low_confidence(threshold),
-            suspicious_count: self.db.count_suspicious(),
-            unscreened_hoax_count: self.db.count_unscreened_credibility(None),
+            low_confidence_count,
+            suspicious_count,
+            unscreened_hoax_count,
             fact_checks_running: self
                 .fact_checks_running
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -1034,7 +1082,10 @@ impl Core {
         let s = self.settings();
         let model = self.escalation_model_for_actions(&s);
         self.model_overrides.lock().unwrap().insert(id, model.clone());
-        self.db.retry_item(id);
+        if !self.db.retry_item(id) {
+            self.model_overrides.lock().unwrap().remove(&id);
+            return model;
+        }
         self.db.log(
             Level::Info,
             Some(id),
@@ -1077,13 +1128,15 @@ impl Core {
         }
 
         let scope = category.clone().unwrap_or_else(|| "semua kategori".into());
-        self.metrics.set_hoax_scan(HoaxScanProgress {
+        if !self.metrics.try_start_hoax_scan(HoaxScanProgress {
             running: true,
             done: 0,
             total,
             suspicious_found: 0,
             status: format!("Memindai {total} bookmark lama ({scope}) dengan teks saja..."),
-        });
+        }) {
+            return 0;
+        }
         self.db.log(
             Level::Info,
             None,
@@ -1091,107 +1144,152 @@ impl Core {
             &format!("Memulai pemindaian hoaks teks-saja untuk {total} bookmark lama ({scope})."),
         );
 
+        struct HoaxScanGuard<'a>(&'a Metrics);
+        impl Drop for HoaxScanGuard<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .finish_hoax_scan_if_running("Pemindaian hoaks dihentikan.");
+            }
+        }
+
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            use std::sync::atomic::{AtomicUsize, Ordering};
             const BATCH_SIZE: usize = 15;
-            let s = core.settings();
-            let mut done = 0usize;
-            let mut suspicious_ids: Vec<i64> = Vec::new();
-            let mut unverified_count = 0usize;
-            let mut total_cost = 0.0f64;
-            let mut errors = 0usize;
+            let _guard = HoaxScanGuard(&core.metrics);
+            let s = Arc::new(core.settings());
+            let client = Arc::new(client);
+            let concurrency = s.classify_workers.clamp(1, 6);
+            let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+            let done_cnt = Arc::new(AtomicUsize::new(0));
+            let suspicious_ids = Arc::new(Mutex::new(Vec::<i64>::new()));
+            let unverified_cnt = Arc::new(AtomicUsize::new(0));
+            let errors_cnt = Arc::new(AtomicUsize::new(0));
+            let total_cost_bits = Arc::new(Mutex::new(0.0f64));
+            let auth_aborted = Arc::new(Mutex::new(Option::<String>::None));
 
-            for chunk in items.chunks(BATCH_SIZE) {
-                match crate::factcheck::screen_credibility_batch(&client, &core.limiter, chunk, &s).await {
-                    Ok(out) => {
-                        total_cost += out.cost_usd;
-                        core.db.record_usage(
-                            &out.model_used,
-                            "hoax_scan",
-                            out.prompt_tokens,
-                            out.output_tokens,
-                            out.cost_usd,
-                        );
-                        core.metrics.record_session_usage(
-                            out.prompt_tokens,
-                            out.output_tokens,
-                            out.cost_usd,
-                        );
+            let mut handles = Vec::new();
+            for raw_chunk in items.chunks(BATCH_SIZE) {
+                let permit = sem.clone().acquire_owned().await;
+                let Ok(permit) = permit else { break };
+                if auth_aborted.lock().unwrap().is_some() {
+                    drop(permit);
+                    break;
+                }
+                let chunk = raw_chunk.to_vec();
+                let core = Arc::clone(&core);
+                let client = Arc::clone(&client);
+                let s = Arc::clone(&s);
+                let done_cnt = Arc::clone(&done_cnt);
+                let suspicious_ids = Arc::clone(&suspicious_ids);
+                let unverified_cnt = Arc::clone(&unverified_cnt);
+                let errors_cnt = Arc::clone(&errors_cnt);
+                let total_cost_bits = Arc::clone(&total_cost_bits);
+                let auth_aborted = Arc::clone(&auth_aborted);
 
-                        let mut seen_ids = std::collections::HashSet::new();
-                        for hit in out.hits {
-                            if !chunk.iter().any(|c| c.id == hit.id) {
-                                continue;
+                handles.push(tokio::spawn(async move {
+                    let _permit = permit;
+                    if auth_aborted.lock().unwrap().is_some() {
+                        return;
+                    }
+                    let mut local_susp_count = 0usize;
+                    match crate::factcheck::screen_credibility_batch(&client, &core.limiter, &chunk, &s).await {
+                        Ok(out) => {
+                            *total_cost_bits.lock().unwrap() += out.cost_usd;
+                            core.db.record_usage(
+                                &out.model_used,
+                                "hoax_scan",
+                                out.prompt_tokens,
+                                out.output_tokens,
+                                out.cost_usd,
+                            );
+                            core.metrics.record_session_usage(
+                                out.prompt_tokens,
+                                out.output_tokens,
+                                out.cost_usd,
+                            );
+
+                            let mut seen_ids = HashSet::new();
+                            let mut local_susp = Vec::new();
+                            let mut local_unv = 0usize;
+                            for hit in out.hits {
+                                if !chunk.iter().any(|c| c.id == hit.id) {
+                                    continue;
+                                }
+                                seen_ids.insert(hit.id);
+                                let _ = core.db.save_credibility(hit.id, &hit.credibility, &hit.reason);
+                                if hit.credibility == "curiga_hoaks" {
+                                    local_susp.push(hit.id);
+                                    core.db.log(
+                                        Level::Warn,
+                                        Some(hit.id),
+                                        "hoaks",
+                                        &format!("Pindai lama -> Curiga Hoaks: {}", hit.reason),
+                                    );
+                                } else if hit.credibility == "belum_terverifikasi" {
+                                    local_unv += 1;
+                                }
                             }
-                            seen_ids.insert(hit.id);
-                            let _ = core.db.save_credibility(hit.id, &hit.credibility, &hit.reason);
-                            if hit.credibility == "curiga_hoaks" {
-                                suspicious_ids.push(hit.id);
+                            local_susp_count = local_susp.len();
+                            if !local_susp.is_empty() {
+                                suspicious_ids.lock().unwrap().extend(local_susp);
+                            }
+                            if local_unv > 0 {
+                                unverified_cnt.fetch_add(local_unv, Ordering::Relaxed);
+                            }
+                            let omitted = chunk.iter().filter(|it| !seen_ids.contains(&it.id)).count();
+                            if omitted > 0 {
                                 core.db.log(
                                     Level::Warn,
-                                    Some(hit.id),
+                                    None,
                                     "hoaks",
-                                    &format!("Pindai lama -> Curiga Hoaks: {}", hit.reason),
+                                    &format!(
+                                        "Batch pindai hoaks melewatkan {omitted} bookmark; dibiarkan belum dipindai agar bisa diulang."
+                                    ),
                                 );
-                            } else if hit.credibility == "belum_terverifikasi" {
-                                unverified_count += 1;
                             }
                         }
-                        // Leave omitted IDs unscreened so they are not falsely marked safe and can be retried.
-                        let omitted = chunk.iter().filter(|it| !seen_ids.contains(&it.id)).count();
-                        if omitted > 0 {
+                        Err(e) => {
+                            errors_cnt.fetch_add(1, Ordering::Relaxed);
                             core.db.log(
-                                Level::Warn,
+                                Level::Error,
                                 None,
                                 "hoaks",
-                                &format!(
-                                    "Batch pindai hoaks melewatkan {omitted} bookmark; dibiarkan belum dipindai agar bisa diulang."
-                                ),
+                                &format!("Batch pindai hoaks gagal: {e}"),
                             );
+                            if matches!(e.kind, ErrorKind::Auth) {
+                                *auth_aborted.lock().unwrap() = Some(e.to_string());
+                            }
                         }
                     }
-                    Err(e) => {
-                        errors += 1;
-                        core.db.log(
-                            Level::Error,
-                            None,
-                            "hoaks",
-                            &format!("Batch pindai hoaks gagal: {e}"),
-                        );
-                        if matches!(e.kind, ErrorKind::Auth) {
-                            core.metrics.set_hoax_scan(HoaxScanProgress {
-                                running: false,
-                                done,
-                                total,
-                                suspicious_found: suspicious_ids.len(),
-                                status: format!("Dihentikan (API ditolak): {e}"),
-                            });
-                            return;
-                        }
-                    }
-                }
-                done = (done + chunk.len()).min(total);
-                core.metrics.set_hoax_scan(HoaxScanProgress {
-                    running: true,
-                    done,
-                    total,
-                    suspicious_found: suspicious_ids.len(),
-                    status: format!(
-                        "Memindai {done}/{total} bookmark ({} Curiga Hoaks ditemukan)...",
-                        suspicious_ids.len()
-                    ),
-                });
+                    done_cnt.fetch_add(chunk.len(), Ordering::AcqRel);
+                    core.metrics.advance_hoax_scan(chunk.len(), local_susp_count);
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
             }
 
-            let auto_fc_n = if s.auto_fact_check && !suspicious_ids.is_empty() {
-                let ids = suspicious_ids.clone();
-                let c2 = Arc::clone(&core);
-                core.rt.spawn(async move {
-                    for id in ids {
-                        c2.run_fact_check(id).await;
-                    }
+            let done = done_cnt.load(Ordering::Acquire).min(total);
+            let suspicious_list = suspicious_ids.lock().unwrap().clone();
+            let unverified_count = unverified_cnt.load(Ordering::Acquire);
+            let errors = errors_cnt.load(Ordering::Acquire);
+            let total_cost = *total_cost_bits.lock().unwrap();
+
+            if let Some(auth_err) = auth_aborted.lock().unwrap().clone() {
+                core.metrics.set_hoax_scan(HoaxScanProgress {
+                    running: false,
+                    done,
+                    total,
+                    suspicious_found: suspicious_list.len(),
+                    status: format!("Dihentikan (API ditolak): {auth_err}"),
                 });
-                suspicious_ids.len()
+                return;
+            }
+
+            let auto_fc_n = if s.auto_fact_check && !suspicious_list.is_empty() {
+                core.spawn_fact_check_batch(suspicious_list.clone());
+                suspicious_list.len()
             } else {
                 0
             };
@@ -1208,19 +1306,44 @@ impl Core {
             };
             let summary = format!(
                 "Pindai hoaks selesai: {done}/{total} dipindai → {} Curiga Hoaks, {unverified_count} Belum Terverifikasi (${total_cost:.4}){fc_note}{err_note}.",
-                suspicious_ids.len()
+                suspicious_list.len()
             );
             core.metrics.set_hoax_scan(HoaxScanProgress {
                 running: false,
                 done,
                 total,
-                suspicious_found: suspicious_ids.len(),
+                suspicious_found: suspicious_list.len(),
                 status: summary.clone(),
             });
             core.db.log(Level::Info, None, "hoaks", &summary);
         });
 
         total
+    }
+
+    fn spawn_fact_check_batch(self: &Arc<Self>, ids: Vec<i64>) {
+        if ids.is_empty() {
+            return;
+        }
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let concurrency = core.settings().classify_workers.clamp(1, 6);
+            let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+            let mut handles = Vec::with_capacity(ids.len());
+            for id in ids {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let c = Arc::clone(&core);
+                handles.push(tokio::spawn(async move {
+                    let _permit = permit;
+                    c.run_fact_check(id).await;
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        });
     }
 
     /// Runs a web-grounded fact check (OpenRouter Web Search plugin) for one bookmark in the background.
@@ -1244,12 +1367,7 @@ impl Core {
             "hoaks",
             &format!("Menjadwalkan cek fakta web untuk {n} bookmark."),
         );
-        let core = Arc::clone(self);
-        self.rt.spawn(async move {
-            for id in ids {
-                core.run_fact_check(id).await;
-            }
-        });
+        self.spawn_fact_check_batch(ids);
         n
     }
 
@@ -1284,6 +1402,17 @@ impl Core {
             return;
         };
         let s = self.settings();
+        struct FactCheckRunGuard<'a> {
+            running: &'a std::sync::atomic::AtomicUsize,
+            metrics: &'a Metrics,
+            item_id: i64,
+        }
+        impl Drop for FactCheckRunGuard<'_> {
+            fn drop(&mut self) {
+                self.metrics.end_task(self.item_id);
+                self.running.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         self.fact_checks_running.fetch_add(1, Ordering::SeqCst);
         let label = format!(
             "Cek fakta: {}",
@@ -1295,6 +1424,11 @@ impl Core {
                 .unwrap_or_else(|| format!("#{item_id}"))
         );
         self.metrics.begin_task(item_id, "factcheck", label);
+        let _run_guard = FactCheckRunGuard {
+            running: &self.fact_checks_running,
+            metrics: &self.metrics,
+            item_id,
+        };
         match crate::factcheck::fact_check_item(&client, &self.limiter, &item, &s).await {
             Ok(out) => {
                 let _ = self.db.save_fact_check(item_id, &out.fact, &out.model_used);
@@ -1336,8 +1470,6 @@ impl Core {
                 );
             }
         }
-        self.metrics.end_task(item_id);
-        self.fact_checks_running.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Manually quarantines / releases a bookmark (excluded from MCP, semantic search, and Obsidian).
@@ -1400,10 +1532,7 @@ impl Core {
                 map.insert(id, model.clone());
             }
         }
-        for &id in &ids {
-            self.db.retry_item(id);
-        }
-        let n = ids.len();
+        let n = self.db.retry_items_batch(&ids);
         self.db.log(
             Level::Info,
             None,

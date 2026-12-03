@@ -8,7 +8,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -24,9 +25,18 @@ pub struct AntigravityStatus {
     pub available_models: Vec<String>,
 }
 
-/// Locates the official `agy` CLI binary (`BOOKMARKMASTER_AGY`, `%LOCALAPPDATA%\agy\bin\agy.exe`,
-/// app folder, or `PATH`).
-pub fn agy_binary() -> Option<PathBuf> {
+static AGY_BIN_CACHE: OnceLock<Mutex<Option<(Instant, Option<PathBuf>)>>> = OnceLock::new();
+const AGY_BIN_TTL: Duration = Duration::from_secs(30);
+
+pub fn invalidate_binary_cache() {
+    if let Some(m) = AGY_BIN_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+}
+
+fn find_agy_binary_uncached() -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("BOOKMARKMASTER_AGY") {
         let p = PathBuf::from(raw.trim());
         if p.is_file() {
@@ -56,6 +66,24 @@ pub fn agy_binary() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Locates the official `agy` CLI binary (`BOOKMARKMASTER_AGY`, `%LOCALAPPDATA%\agy\bin\agy.exe`,
+/// app folder, or `PATH`), cached for 30s so UI frames never scan `PATH`.
+pub fn agy_binary() -> Option<PathBuf> {
+    let cache = AGY_BIN_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, path)) = g.as_ref() {
+            if ts.elapsed() < AGY_BIN_TTL {
+                return path.clone();
+            }
+        }
+    }
+    let found = find_agy_binary_uncached();
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), found.clone()));
+    }
+    found
 }
 
 pub fn is_available() -> bool {
@@ -174,6 +202,7 @@ impl AntigravityClient {
     }
 
     pub async fn test_connection(&self) -> Result<AntigravityStatus, ApiError> {
+        invalidate_binary_cache();
         let schema = json!({
             "type": "object",
             "additionalProperties": false,

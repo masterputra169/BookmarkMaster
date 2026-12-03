@@ -160,8 +160,8 @@ impl Default for Settings {
 
 impl Settings {
     pub fn sanitized(mut self) -> Self {
-        self.fetch_workers = self.fetch_workers.clamp(1, 4);
-        self.classify_workers = self.classify_workers.clamp(1, 8);
+        self.fetch_workers = self.fetch_workers.clamp(1, 8);
+        self.classify_workers = self.classify_workers.clamp(1, 12);
         self.requests_per_minute = self.requests_per_minute.clamp(1, 2000);
         if !matches!(self.video_quality.as_str(), "best" | "1080" | "720" | "480" | "360") {
             self.video_quality = "480".into();

@@ -65,30 +65,62 @@ pub async fn run_auto_clustering(
             total,
             last_error: None,
         });
-        let mut done = 0usize;
-        for chunk in missing_idx.chunks(50) {
-            let texts: Vec<String> = chunk.iter().map(|&i| inputs[i].text.clone()).collect();
-            let (vecs, usage) = client
-                .embed_batch(&settings.embedding_model, &texts, EMBED_DIMS)
-                .await
-                .map_err(|e| anyhow::anyhow!("Embedding gagal: {e}"))?;
-            let cost = usage.reported_cost_usd.unwrap_or(0.0);
-            db.record_usage(&settings.embedding_model, "embed", usage.prompt_tokens, 0, cost);
-            metrics.record_session_usage(usage.prompt_tokens, 0, cost);
-
-            for (&idx, mut v) in chunk.iter().zip(vecs.into_iter()) {
+        if crate::secrets::openrouter_key().is_none() {
+            // Offline local-hash embeddings: compute all in one blocking pass + single DB transaction.
+            let pairs: Vec<(usize, i64, String)> = missing_idx
+                .iter()
+                .map(|&i| (i, inputs[i].item_id, inputs[i].text.clone()))
+                .collect();
+            let computed = tokio::task::spawn_blocking(move || {
+                let dims = EMBED_DIMS.max(8) as usize;
+                pairs
+                    .into_iter()
+                    .map(|(idx, id, txt)| (idx, id, crate::ai::local_embedding(&txt, dims)))
+                    .collect::<Vec<_>>()
+            })
+            .await?;
+            let mut db_batch = Vec::with_capacity(computed.len());
+            for (idx, item_id, mut v) in computed {
                 l2_normalize(&mut v);
-                db.set_embedding(inputs[idx].item_id, &v);
+                db_batch.push((item_id, v.clone()));
                 inputs[idx].embedding = Some(v);
             }
-            done += chunk.len();
+            db.set_embeddings_batch(&db_batch)?;
             metrics.set_cluster(ClusterProgress {
                 running: true,
-                phase: format!("Membuat embedding ({done}/{total})..."),
-                done,
+                phase: format!("Membuat embedding ({total}/{total})..."),
+                done: total,
                 total,
                 last_error: None,
             });
+        } else {
+            let mut done = 0usize;
+            for chunk in missing_idx.chunks(50) {
+                let texts: Vec<String> = chunk.iter().map(|&i| inputs[i].text.clone()).collect();
+                let (vecs, usage) = client
+                    .embed_batch(&settings.embedding_model, &texts, EMBED_DIMS)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Embedding gagal: {e}"))?;
+                let cost = usage.reported_cost_usd.unwrap_or(0.0);
+                db.record_usage(&settings.embedding_model, "embed", usage.prompt_tokens, 0, cost);
+                metrics.record_session_usage(usage.prompt_tokens, 0, cost);
+
+                let mut db_batch = Vec::with_capacity(chunk.len());
+                for (&idx, mut v) in chunk.iter().zip(vecs.into_iter()) {
+                    l2_normalize(&mut v);
+                    db_batch.push((inputs[idx].item_id, v.clone()));
+                    inputs[idx].embedding = Some(v);
+                }
+                db.set_embeddings_batch(&db_batch)?;
+                done += chunk.len();
+                metrics.set_cluster(ClusterProgress {
+                    running: true,
+                    phase: format!("Membuat embedding ({done}/{total})..."),
+                    done,
+                    total,
+                    last_error: None,
+                });
+            }
         }
     }
 
@@ -257,53 +289,96 @@ fn parse_cluster_names(v: &Value, k: usize) -> Vec<(String, String)> {
     out
 }
 
-pub fn choose_and_cluster(vectors: &[Vec<f32>], forced_k: Option<usize>) -> (usize, Vec<usize>, Vec<Vec<f32>>) {
+fn flatten_vectors(vectors: &[Vec<f32>]) -> (Vec<f32>, usize, usize) {
     let n = vectors.len();
+    let d = vectors.first().map(|v| v.len()).unwrap_or(0);
+    let mut flat = Vec::with_capacity(n * d);
+    for v in vectors {
+        if v.len() >= d {
+            flat.extend_from_slice(&v[..d]);
+        } else {
+            flat.extend_from_slice(v);
+            flat.resize(flat.len() + (d - v.len()), 0.0);
+        }
+    }
+    (flat, n, d)
+}
+
+fn unflatten_centroids(flat: &[f32], k: usize, d: usize) -> Vec<Vec<f32>> {
+    if d == 0 {
+        return Vec::new();
+    }
+    (0..k)
+        .map(|ci| flat[ci * d..(ci + 1) * d].to_vec())
+        .collect()
+}
+
+pub fn choose_and_cluster(vectors: &[Vec<f32>], forced_k: Option<usize>) -> (usize, Vec<usize>, Vec<Vec<f32>>) {
+    let (flat, n, d) = flatten_vectors(vectors);
+    if n == 0 || d == 0 {
+        return (0, Vec::new(), Vec::new());
+    }
     if let Some(fk) = forced_k {
-        let k = fk.clamp(2, n.min(24));
-        let (labels, centroids) = spherical_kmeans(vectors, k, 42);
-        return (k, labels, centroids);
+        let min_k = 2usize.min(n);
+        let max_k = n.min(24).max(min_k);
+        let k = fk.clamp(min_k, max_k);
+        let (labels, flat_c) = spherical_kmeans_flat(&flat, n, d, k, 42);
+        return (k, labels, unflatten_centroids(&flat_c, k, d));
     }
 
     let min_k = 2usize.min(n);
     let max_k = ((n as f64 / 2.0).sqrt().ceil() as usize + 3).clamp(min_k, n.min(16));
     let mut best_score = f32::NEG_INFINITY;
-    let mut best: Option<(usize, Vec<usize>, Vec<Vec<f32>>)> = None;
+    let mut best: Option<(usize, Vec<usize>, Vec<f32>)> = None;
 
     for k in min_k..=max_k {
-        let (labels, centroids) = spherical_kmeans(vectors, k, 42 + k as u64);
-        let score = silhouette_cosine(vectors, &labels, k);
+        let (labels, flat_c) = spherical_kmeans_flat(&flat, n, d, k, 42 + k as u64);
+        let score = silhouette_cosine_flat(&flat, n, d, &labels, k);
         if score > best_score {
             best_score = score;
-            best = Some((k, labels, centroids));
+            best = Some((k, labels, flat_c));
         }
     }
-    best.unwrap_or_else(|| {
-        let (l, c) = spherical_kmeans(vectors, min_k, 42);
+    let (k, labels, flat_c) = best.unwrap_or_else(|| {
+        let (l, c) = spherical_kmeans_flat(&flat, n, d, min_k, 42);
         (min_k, l, c)
-    })
+    });
+    (k, labels, unflatten_centroids(&flat_c, k, d))
 }
 
 pub fn spherical_kmeans(vectors: &[Vec<f32>], k: usize, seed: u64) -> (Vec<usize>, Vec<Vec<f32>>) {
-    let n = vectors.len();
-    let d = vectors.first().map(|v| v.len()).unwrap_or(0);
+    let (flat, n, d) = flatten_vectors(vectors);
+    if n == 0 || d == 0 {
+        return (vec![], vec![]);
+    }
+    let k = k.clamp(1, n.max(1));
+    let (labels, flat_c) = spherical_kmeans_flat(&flat, n, d, k, seed);
+    (labels, unflatten_centroids(&flat_c, k, d))
+}
+
+fn spherical_kmeans_flat(flat: &[f32], n: usize, d: usize, k: usize, seed: u64) -> (Vec<usize>, Vec<f32>) {
     let k = k.clamp(1, n.max(1));
     if n == 0 || d == 0 {
         return (vec![], vec![]);
     }
 
     let mut rng = XorShift64(seed.max(1));
-    let mut centroids: Vec<Vec<f32>> = Vec::with_capacity(k);
-    centroids.push(vectors[(rng.next() as usize) % n].clone());
+    let mut centroids = Vec::with_capacity(k * d);
+    let first = (rng.next() as usize) % n;
+    centroids.extend_from_slice(&flat[first * d..(first + 1) * d]);
 
     let mut dists = vec![1.0f32; n];
-    while centroids.len() < k {
+    for c_count in 1..k {
         let mut total = 0.0f64;
-        for (i, v) in vectors.iter().enumerate() {
-            let max_sim = centroids
-                .iter()
-                .map(|c| dot(v, c))
-                .fold(f32::NEG_INFINITY, f32::max);
+        for i in 0..n {
+            let v = &flat[i * d..(i + 1) * d];
+            let mut max_sim = f32::NEG_INFINITY;
+            for ci in 0..c_count {
+                let s = dot(v, &centroids[ci * d..(ci + 1) * d]);
+                if s > max_sim {
+                    max_sim = s;
+                }
+            }
             let dist = (1.0 - max_sim).max(0.0);
             let sq = dist * dist;
             dists[i] = sq;
@@ -323,17 +398,21 @@ pub fn spherical_kmeans(vectors: &[Vec<f32>], k: usize, seed: u64) -> (Vec<usize
             }
             idx
         };
-        centroids.push(vectors[chosen].clone());
+        centroids.extend_from_slice(&flat[chosen * d..(chosen + 1) * d]);
     }
 
     let mut labels = vec![0usize; n];
+    let mut sums = vec![0.0f32; k * d];
+    let mut counts = vec![0usize; k];
+
     for _iter in 0..40 {
         let mut changed = false;
-        for (i, v) in vectors.iter().enumerate() {
+        for i in 0..n {
+            let v = &flat[i * d..(i + 1) * d];
             let mut best_c = 0;
             let mut best_sim = f32::NEG_INFINITY;
-            for (ci, c) in centroids.iter().enumerate() {
-                let s = dot(v, c);
+            for ci in 0..k {
+                let s = dot(v, &centroids[ci * d..(ci + 1) * d]);
                 if s > best_sim {
                     best_sim = s;
                     best_c = ci;
@@ -344,20 +423,25 @@ pub fn spherical_kmeans(vectors: &[Vec<f32>], k: usize, seed: u64) -> (Vec<usize
                 changed = true;
             }
         }
-        let mut sums = vec![vec![0.0f32; d]; k];
-        let mut counts = vec![0usize; k];
+        sums.fill(0.0);
+        counts.fill(0);
         for (i, &c) in labels.iter().enumerate() {
             counts[c] += 1;
-            for j in 0..d {
-                sums[c][j] += vectors[i][j];
+            let dst = &mut sums[c * d..(c + 1) * d];
+            let src = &flat[i * d..(i + 1) * d];
+            for (a, b) in dst.iter_mut().zip(src.iter()) {
+                *a += *b;
             }
         }
         for c in 0..k {
+            let dst = &mut centroids[c * d..(c + 1) * d];
             if counts[c] > 0 {
-                l2_normalize(&mut sums[c]);
-                centroids[c] = sums[c].clone();
+                let sum_slice = &mut sums[c * d..(c + 1) * d];
+                l2_normalize(sum_slice);
+                dst.copy_from_slice(sum_slice);
             } else {
-                centroids[c] = vectors[(rng.next() as usize) % n].clone();
+                let pick = (rng.next() as usize) % n;
+                dst.copy_from_slice(&flat[pick * d..(pick + 1) * d]);
             }
         }
         if !changed {
@@ -367,25 +451,28 @@ pub fn spherical_kmeans(vectors: &[Vec<f32>], k: usize, seed: u64) -> (Vec<usize
     (labels, centroids)
 }
 
-fn silhouette_cosine(vectors: &[Vec<f32>], labels: &[usize], k: usize) -> f32 {
-    let n = vectors.len();
-    if k <= 1 || n <= k {
+fn silhouette_cosine_flat(flat: &[f32], n: usize, d: usize, labels: &[usize], k: usize) -> f32 {
+    if k <= 1 || n <= k || d == 0 {
         return -1.0;
     }
     let step = (n / 250).max(1);
     let mut sum_s = 0.0f32;
     let mut count_s = 0usize;
+    let mut b_sums = vec![0.0f32; k];
+    let mut b_cnts = vec![0usize; k];
     for i in (0..n).step_by(step) {
+        let vi = &flat[i * d..(i + 1) * d];
         let ci = labels[i];
         let mut a_sum = 0.0f32;
         let mut a_cnt = 0usize;
-        let mut b_sums = vec![0.0f32; k];
-        let mut b_cnts = vec![0usize; k];
+        b_sums.fill(0.0);
+        b_cnts.fill(0);
         for j in (0..n).step_by(step) {
             if i == j {
                 continue;
             }
-            let dist = (1.0 - dot(&vectors[i], &vectors[j])).max(0.0);
+            let vj = &flat[j * d..(j + 1) * d];
+            let dist = (1.0 - dot(vi, vj)).max(0.0);
             let cj = labels[j];
             if cj == ci {
                 a_sum += dist;
@@ -419,7 +506,20 @@ fn silhouette_cosine(vectors: &[Vec<f32>], labels: &[usize], k: usize) -> f32 {
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut ac = a.chunks_exact(4);
+    let mut bc = b.chunks_exact(4);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        s0 += x[0] * y[0];
+        s1 += x[1] * y[1];
+        s2 += x[2] * y[2];
+        s3 += x[3] * y[3];
+    }
+    let rem: f32 = ac.remainder().iter().zip(bc.remainder()).map(|(x, y)| x * y).sum();
+    s0 + s1 + s2 + s3 + rem
 }
 
 pub fn l2_normalize(v: &mut [f32]) {
@@ -477,5 +577,14 @@ mod tests {
         assert_eq!(labels[6], labels[7]);
         assert_ne!(labels[0], labels[3]);
         assert_ne!(labels[3], labels[6]);
+    }
+
+    #[test]
+    fn choose_and_cluster_single_item_with_forced_k_does_not_panic() {
+        let vecs = vec![vec![1.0, 0.0, 0.0]];
+        let (k, labels, centroids) = choose_and_cluster(&vecs, Some(3));
+        assert_eq!(k, 1);
+        assert_eq!(labels, vec![0]);
+        assert_eq!(centroids.len(), 1);
     }
 }
