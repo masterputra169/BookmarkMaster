@@ -11,7 +11,7 @@
 [![MCP](https://img.shields.io/badge/MCP-JSON--RPC_2.0-5e6ad2)](#local-mcp-server-bookmark-master-mcpexe)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-[**Download Release v0.1.0**](https://github.com/masterputra169/BookMarkMaster/releases/latest) • [Features](#key-features) • [Quick Start](#quick-start-prebuilt-windows-release) • [AI Providers](#two-official-multimodal-ai-providers) • [MCP Setup](#local-mcp-server-bookmark-master-mcpexe) • [Build from Source](#building-from-source-windows)
+[**Download Release v0.2.0**](https://github.com/masterputra169/BookMarkMaster/releases/latest) • [Features](#key-features) • [Quick Start](#quick-start-prebuilt-windows-release) • [AI Providers](#two-official-multimodal-ai-providers) • [MCP Setup](#local-mcp-server-bookmark-master-mcpexe) • [Build from Source](#building-from-source-windows)
 
 </div>
 
@@ -33,7 +33,7 @@ Most saved social bookmarks end up forgotten in giant platform silos—broken li
 
 ## Quick Start (Prebuilt Windows Release)
 
-1. Download **`BookmarkMaster-v0.1.0-windows-x64.zip`** from the [Releases page](https://github.com/masterputra169/BookMarkMaster/releases/latest) and extract it to a folder (e.g., `D:\Apps\BookmarkMaster`).
+1. Download **`BookmarkMaster-v0.2.0-windows-x64.zip`** from the [Releases page](https://github.com/masterputra169/BookMarkMaster/releases/latest) and extract it to a folder (e.g., `D:\Apps\BookmarkMaster`).
 2. Launch **`bookmark-master.exe`**.
 3. Open **Settings → AI & Models** and configure one of the two official AI backends:
    - **OpenRouter (API Key)** — paste your `sk-or-v1-...` key (saved securely in Windows Credential Manager) and click **Test connection**, *or*
