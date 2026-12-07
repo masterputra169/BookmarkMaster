@@ -33,5 +33,14 @@ lto = "thin"
 codegen-units = 1
 opt-level = 3
 
+# Rapid local release-speed iteration (~3-5x faster compile/link than thin-LTO release)
+[profile.release-fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2

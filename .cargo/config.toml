@@ -1,0 +1,7 @@
+# Portable Windows Cargo settings for BookmarkMaster.
+# Native linker (rust-lld) and sccache compiler caching are auto-configured
+# dynamically in build-env.bat so plain `cargo` also stays portable for everyone.
+
+[alias]
+b-fast = "build --profile release-fast"
+nt = "nextest run --workspace --exclude mv-engine"

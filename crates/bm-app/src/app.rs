@@ -182,7 +182,7 @@ impl BookmarkMasterApp {
             rename_from: None,
             rename_to: String::new(),
             cluster_auto_k: true,
-            cluster_k: 6,
+            cluster_k: 12,
             brain_category_scope: None,
             brain_query: String::new(),
             brain_searching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3285,10 +3285,10 @@ impl BookmarkMasterApp {
         let cl = &snap.monitor.cluster;
         theme::full_width_card(ui, p, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.cluster_auto_k, lang.t("Jumlah kategori otomatis (Silhouette)", "Auto cluster count (Silhouette)"));
+                ui.checkbox(&mut self.cluster_auto_k, lang.t("Jumlah kategori otomatis (adaptif + mean-centered)", "Auto cluster count (adaptive + mean-centered)"));
                 if !self.cluster_auto_k {
                     ui.label(lang.t("Target klaster:", "Target clusters:"));
-                    ui.add(egui::DragValue::new(&mut self.cluster_k).range(2..=20));
+                    ui.add(egui::DragValue::new(&mut self.cluster_k).range(2..=24));
                 }
                 let can_run = !cl.running && snap.stats.count(Status::Done) >= 4;
                 if theme::anim_button(
@@ -3307,6 +3307,37 @@ impl BookmarkMasterApp {
                     let fk = if self.cluster_auto_k { None } else { Some(self.cluster_k) };
                     self.core.trigger_clustering(fk);
                     self.dirty = true;
+                }
+                if theme::anim_button(
+                    ui,
+                    "restore_ai_cats",
+                    lang.t("Pulihkan kategori asli AI", "Restore AI categories"),
+                    Some(Icon::Refresh),
+                    BtnVariant::Secondary,
+                    32.0,
+                    !cl.running && snap.stats.count(Status::Done) > 0,
+                    false,
+                    p,
+                )
+                .on_hover_text(lang.t(
+                    "Kembalikan kategori awal hasil klasifikasi AI sebelum auto-clustering",
+                    "Restore original AI-classified categories before auto-clustering",
+                ))
+                .clicked()
+                {
+                    match self.core.restore_original_ai_categories() {
+                        Ok((items, cats)) => {
+                            self.push_toast(
+                                false,
+                                match lang {
+                                    Lang::Id => format!("Kategori asli AI dipulihkan untuk {items} bookmark ({cats} kategori)"),
+                                    Lang::En => format!("Restored original AI categories for {items} bookmarks ({cats} categories)"),
+                                },
+                            );
+                            self.dirty = true;
+                        }
+                        Err(e) => self.push_toast(true, format!("{}: {e}", lang.t("Gagal memulihkan kategori", "Failed to restore categories"))),
+                    }
                 }
                 if theme::anim_button(ui, "prune_cats", lang.t("Bersihkan kosong", "Prune empty"), Some(Icon::Trash), BtnVariant::Secondary, 32.0, true, false, p).clicked() {
                     let n = self.core.db.prune_empty_categories();

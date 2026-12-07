@@ -15,6 +15,17 @@ fn main() -> eframe::Result<()> {
     let paths = Paths::default_windows();
     let _ = std::fs::create_dir_all(&paths.data_dir);
 
+    if std::env::args().any(|a| a == "--sync-obsidian") {
+        let db = bm_core::db::Db::open(&paths.db)
+            .expect("gagal membuka database BookmarkMaster");
+        let settings = db.load_settings();
+        if let Err(e) = bm_core::obsidian::sync_vault_all(&db, &settings) {
+            eprintln!("Obsidian sync gagal: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // Bounded crash log in %LOCALAPPDATA%\BookmarkMaster\crash.log
     let log_dir = paths.data_dir.clone();
     let prev = std::panic::take_hook();

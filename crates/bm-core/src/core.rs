@@ -758,6 +758,23 @@ impl Core {
         });
     }
 
+    pub fn restore_original_ai_categories(self: &Arc<Self>) -> Result<(usize, usize)> {
+        let (items, cats) = self.db.restore_original_ai_categories()?;
+        if items > 0 {
+            self.db.log(
+                Level::Info,
+                None,
+                "cluster",
+                &format!("Memulihkan kategori asli AI untuk {items} bookmark ({cats} kategori)."),
+            );
+            let s = self.settings();
+            if s.obsidian_auto_sync && !s.obsidian_vault_dir.trim().is_empty() {
+                self.trigger_obsidian_sync();
+            }
+        }
+        Ok((items, cats))
+    }
+
     pub fn trigger_x_connect(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {

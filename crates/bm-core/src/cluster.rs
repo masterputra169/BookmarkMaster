@@ -131,7 +131,7 @@ pub async fn run_auto_clustering(
         .max()
         .unwrap_or(EMBED_DIMS as usize);
 
-    let vectors: Vec<Vec<f32>> = inputs
+    let mut vectors: Vec<Vec<f32>> = inputs
         .iter()
         .map(|x| {
             let mut v = x.embedding.clone().unwrap_or_else(|| vec![0.0; dim]);
@@ -140,6 +140,7 @@ pub async fn run_auto_clustering(
             v
         })
         .collect();
+    mean_center_vectors(&mut vectors);
 
     // Step 2: Spherical k-means++ with automatic k selection
     let n = vectors.len();
@@ -286,7 +287,109 @@ fn parse_cluster_names(v: &Value, k: usize) -> Vec<(String, String)> {
             }
         }
     }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(k);
+    for (name, _) in &mut out {
+        let base = name.clone();
+        let mut candidate = base.clone();
+        let mut n = 2usize;
+        while !seen.insert(candidate.to_ascii_lowercase()) {
+            candidate = normalize_category(&format!("{base} {n}"));
+            n += 1;
+        }
+        *name = candidate;
+    }
     out
+}
+
+/// Removes the shared anisotropic cone bias from unit embeddings and re-normalizes.
+pub fn mean_center_vectors(vectors: &mut [Vec<f32>]) {
+    let n = vectors.len();
+    let d = vectors.first().map(|v| v.len()).unwrap_or(0);
+    if n < 4 || d == 0 {
+        return;
+    }
+    let mut mean = vec![0.0f32; d];
+    for v in vectors.iter() {
+        for (m, &x) in mean.iter_mut().zip(v.iter()) {
+            *m += x;
+        }
+    }
+    let inv = 1.0 / n as f32;
+    for m in &mut mean {
+        *m *= inv;
+    }
+    for v in vectors.iter_mut() {
+        let mut norm_sq = 0.0f32;
+        for (x, &m) in v.iter_mut().zip(mean.iter()) {
+            let shifted = *x - m;
+            norm_sq += shifted * shifted;
+            *x = shifted;
+        }
+        let norm = norm_sq.sqrt();
+        if norm > 1e-6 {
+            let inv_n = 1.0 / norm;
+            for x in v.iter_mut() {
+                *x *= inv_n;
+            }
+        }
+    }
+}
+
+fn mean_center_flat(flat: &mut [f32], n: usize, d: usize) {
+    if n < 4 || d == 0 {
+        return;
+    }
+    let mut mean = vec![0.0f32; d];
+    for i in 0..n {
+        let src = &flat[i * d..(i + 1) * d];
+        for (m, &x) in mean.iter_mut().zip(src.iter()) {
+            *m += x;
+        }
+    }
+    let inv = 1.0 / n as f32;
+    for m in &mut mean {
+        *m *= inv;
+    }
+    for i in 0..n {
+        let v = &mut flat[i * d..(i + 1) * d];
+        let mut norm_sq = 0.0f32;
+        for (x, &m) in v.iter_mut().zip(mean.iter()) {
+            let shifted = *x - m;
+            norm_sq += shifted * shifted;
+        }
+        if norm_sq > 1e-12 {
+            let inv_n = 1.0 / norm_sq.sqrt();
+            for (x, &m) in v.iter_mut().zip(mean.iter()) {
+                *x = (*x - m) * inv_n;
+            }
+        }
+    }
+}
+
+fn spherical_kmeans_best(
+    flat: &[f32],
+    n: usize,
+    d: usize,
+    k: usize,
+    base_seed: u64,
+    restarts: usize,
+) -> (Vec<usize>, Vec<f32>) {
+    let mut best_obj = f32::NEG_INFINITY;
+    let mut best: Option<(Vec<usize>, Vec<f32>)> = None;
+    for r in 0..restarts.max(1) {
+        let seed = base_seed.wrapping_add((r as u64) * 1009);
+        let (labels, centroids) = spherical_kmeans_flat(flat, n, d, k, seed);
+        let obj: f32 = labels
+            .iter()
+            .enumerate()
+            .map(|(i, &cid)| dot(&flat[i * d..(i + 1) * d], &centroids[cid * d..(cid + 1) * d]))
+            .sum();
+        if obj > best_obj || best.is_none() {
+            best_obj = obj;
+            best = Some((labels, centroids));
+        }
+    }
+    best.unwrap_or_default()
 }
 
 fn flatten_vectors(vectors: &[Vec<f32>]) -> (Vec<f32>, usize, usize) {
@@ -314,33 +417,52 @@ fn unflatten_centroids(flat: &[f32], k: usize, d: usize) -> Vec<Vec<f32>> {
 }
 
 pub fn choose_and_cluster(vectors: &[Vec<f32>], forced_k: Option<usize>) -> (usize, Vec<usize>, Vec<Vec<f32>>) {
-    let (flat, n, d) = flatten_vectors(vectors);
+    let (mut flat, n, d) = flatten_vectors(vectors);
     if n == 0 || d == 0 {
         return (0, Vec::new(), Vec::new());
     }
+    mean_center_flat(&mut flat, n, d);
     if let Some(fk) = forced_k {
         let min_k = 2usize.min(n);
         let max_k = n.min(24).max(min_k);
         let k = fk.clamp(min_k, max_k);
-        let (labels, flat_c) = spherical_kmeans_flat(&flat, n, d, k, 42);
+        let (labels, flat_c) = spherical_kmeans_best(&flat, n, d, k, 42, 3);
         return (k, labels, unflatten_centroids(&flat_c, k, d));
     }
 
-    let min_k = 2usize.min(n);
-    let max_k = ((n as f64 / 2.0).sqrt().ceil() as usize + 3).clamp(min_k, n.min(16));
+    let (raw_min_k, raw_max_k) = match n {
+        0..=19 => (2, 6),
+        20..=79 => (3, 10),
+        80..=249 => (5, 14),
+        250..=799 => (6, 16),
+        _ => (8, 18),
+    };
+    let min_k = raw_min_k.min(n).max(1);
+    let max_k = raw_max_k.min(n).max(min_k);
     let mut best_score = f32::NEG_INFINITY;
     let mut best: Option<(usize, Vec<usize>, Vec<f32>)> = None;
 
     for k in min_k..=max_k {
-        let (labels, flat_c) = spherical_kmeans_flat(&flat, n, d, k, 42 + k as u64);
-        let score = silhouette_cosine_flat(&flat, n, d, &labels, k);
-        if score > best_score {
+        let (labels, flat_c) = spherical_kmeans_best(&flat, n, d, k, 42 + k as u64, 3);
+        let sil = silhouette_cosine_flat(&flat, n, d, &labels, k);
+        let mut score = sil + 0.008 * (k as f32).ln();
+        if k >= 4 && n > 0 {
+            let mut counts = vec![0usize; k];
+            for &cid in &labels {
+                counts[cid] += 1;
+            }
+            let max_share = *counts.iter().max().unwrap_or(&0) as f32 / n as f32;
+            if max_share > 0.65 {
+                score -= 0.08;
+            }
+        }
+        if score > best_score || best.is_none() {
             best_score = score;
             best = Some((k, labels, flat_c));
         }
     }
     let (k, labels, flat_c) = best.unwrap_or_else(|| {
-        let (l, c) = spherical_kmeans_flat(&flat, n, d, min_k, 42);
+        let (l, c) = spherical_kmeans_best(&flat, n, d, min_k, 42, 3);
         (min_k, l, c)
     });
     (k, labels, unflatten_centroids(&flat_c, k, d))
@@ -586,5 +708,30 @@ mod tests {
         assert_eq!(k, 1);
         assert_eq!(labels, vec![0]);
         assert_eq!(centroids.len(), 1);
+    }
+
+    #[test]
+    fn auto_clustering_breaks_anisotropic_cone_and_scales_k() {
+        // 300 synthetic embeddings across 6 topics, all shifted along a shared cone axis (dim 0..8)
+        // so raw pairwise cosine similarity > 0.4, mimicking LLM embedding anisotropy.
+        let mut rng = XorShift64(999);
+        let dim = 64usize;
+        let mut vecs = Vec::with_capacity(300);
+        for t in 0..6usize {
+            let topic_base = 8 + t * 8;
+            for _ in 0..50 {
+                let mut v = vec![0.0f32; dim];
+                for j in 0..8 {
+                    v[j] = 0.7;
+                }
+                for j in 0..8 {
+                    v[topic_base + j] = 0.45 + 0.05 * rng.next_f64() as f32;
+                }
+                l2_normalize(&mut v);
+                vecs.push(v);
+            }
+        }
+        let (k, _labels, _) = choose_and_cluster(&vecs, None);
+        assert!(k >= 6, "expected k >= 6, got {k}");
     }
 }

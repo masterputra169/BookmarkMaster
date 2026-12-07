@@ -1873,6 +1873,100 @@ impl Db {
         n
     }
 
+    /// Restores each item's original AI-assigned category & description from `classifications.raw_json`
+    /// (allowing instant non-destructive rollback after auto-clustering) and prunes empty categories.
+    /// Returns `(restored_items, distinct_categories)`.
+    pub fn restore_original_ai_categories(&self) -> Result<(usize, usize)> {
+        let (restored, distinct_cats) = {
+            let mut c = self.c();
+            let tx = c.transaction()?;
+            let rows: Vec<(i64, String)> = {
+                let mut st = tx.prepare_cached(
+                    "SELECT item_id, COALESCE(raw_json, '') FROM classifications",
+                )?;
+                let collected = st
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                    .filter_map(|x| x.ok())
+                    .collect();
+                collected
+            };
+
+            let mut parsed: Vec<(i64, String, String)> = Vec::with_capacity(rows.len());
+            let mut cat_descs: HashMap<String, String> = HashMap::new();
+            for (item_id, raw) in rows {
+                if let Some((cat, desc)) = extract_original_category(&raw) {
+                    if !desc.is_empty() {
+                        cat_descs.entry(cat.clone()).or_insert(desc.clone());
+                    } else {
+                        cat_descs.entry(cat.clone()).or_default();
+                    }
+                    parsed.push((item_id, cat, desc));
+                }
+            }
+            if parsed.is_empty() {
+                return Ok((0, 0));
+            }
+
+            let t = now();
+            {
+                let mut up_cat = tx.prepare_cached(
+                    "INSERT INTO categories(name, description, created_by, created_at) VALUES(?1, ?2, 'ai', ?3)
+                     ON CONFLICT(name) DO UPDATE SET
+                        description = CASE WHEN categories.description = '' THEN excluded.description ELSE categories.description END,
+                        created_by = 'ai'",
+                )?;
+                for (name, desc) in &cat_descs {
+                    up_cat.execute(params![name, desc, t])?;
+                }
+            }
+
+            let mut restored_ids = Vec::with_capacity(parsed.len());
+            {
+                let mut up_cls = tx.prepare_cached(
+                    "UPDATE classifications SET category=(SELECT name FROM categories WHERE name=?2) WHERE item_id=?1",
+                )?;
+                for (item_id, cat, _) in &parsed {
+                    up_cls.execute(params![item_id, cat])?;
+                    restored_ids.push(*item_id);
+                }
+            }
+
+            tx.execute(
+                "DELETE FROM categories WHERE name NOT IN (SELECT DISTINCT category FROM classifications)",
+                [],
+            )?;
+            let distinct: usize = tx
+                .query_row("SELECT COUNT(DISTINCT category) FROM classifications", [], |r| r.get::<_, usize>(0))
+                .unwrap_or(cat_descs.len());
+
+            if restored_ids.len() > 100 {
+                tx.execute("DELETE FROM items_fts", [])?;
+                tx.execute(
+                    "INSERT INTO items_fts(rowid, title, text, author, url, category, subcategory, tags, summary,
+                        visual_description, audio_description, transcript_excerpt, key_points, actionable_steps,
+                        entities, ocr_text, when_useful)
+                     SELECT i.id, COALESCE(i.title,''), COALESCE(i.text,''), COALESCE(i.author,''), COALESCE(i.url,''),
+                            COALESCE(c.category,''), COALESCE(c.subcategory,''), COALESCE(c.tags,''), COALESCE(c.summary,''),
+                            COALESCE(c.visual_description,''), COALESCE(c.audio_description,''), COALESCE(c.transcript_excerpt,''),
+                            COALESCE(c.key_points,''), COALESCE(c.actionable_steps,''), COALESCE(c.entities,''),
+                            COALESCE(c.ocr_text,''), COALESCE(c.when_useful,'')
+                     FROM items i LEFT JOIN classifications c ON c.item_id = i.id",
+                    [],
+                )?;
+            } else {
+                for id in &restored_ids {
+                    let _ = sync_fts_row(&tx, *id);
+                }
+            }
+            tx.commit()?;
+            (restored_ids.len(), distinct)
+        };
+        if restored > 0 {
+            self.bump();
+        }
+        Ok((restored, distinct_cats))
+    }
+
     // ------------------------------------------------------------------ clustering
 
     pub fn cluster_inputs(&self) -> Vec<ClusterInput> {
@@ -2180,6 +2274,33 @@ impl Db {
             .collect(),
         }
     }
+}
+
+fn extract_original_category(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(crate::ai::extract_json_text(trimmed)).ok()?;
+    let read_pair = |obj: &serde_json::Value| -> Option<(String, String)> {
+        let cat = obj["category"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        let desc = obj["category_description"].as_str().unwrap_or("").trim().to_string();
+        Some((normalize_category(cat), desc))
+    };
+    if let Some(pair) = read_pair(&val) {
+        return Some(pair);
+    }
+    if let Some(pair) = read_pair(&val["structured_output"]) {
+        return Some(pair);
+    }
+    if let Some(inner) = val["result"].as_str() {
+        if let Ok(inner_val) = serde_json::from_str::<serde_json::Value>(crate::ai::extract_json_text(inner)) {
+            if let Some(pair) = read_pair(&inner_val) {
+                return Some(pair);
+            }
+        }
+    }
+    None
 }
 
 /// Trims, collapses whitespace and title-cases the first letter of a category name.
@@ -2638,5 +2759,63 @@ mod tests {
         assert!(contains_ci("İSTANBUL", "i"));
         assert!(contains_ci("BookmarkMaster", "master"));
         assert!(!contains_ci("BookmarkMaster", "xyz"));
+    }
+
+    #[test]
+    fn restore_original_ai_categories_recovers_after_clustering() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_items(
+            &[item("r1", None, MediaKind::Text), item("r2", None, MediaKind::Text)],
+            None,
+        )
+        .unwrap();
+        let raw1 = r#"{"category":"Teknologi & AI","category_description":"Semua tentang AI"}"#;
+        let raw2 = r#"{"structured_output":{"category":"Keuangan & Kripto","category_description":"Investasi & Web3"}}"#;
+        db.save_classification(
+            1,
+            &Classification {
+                category: "Teknologi & AI".into(),
+                category_description: "Semua tentang AI".into(),
+                summary: "ai".into(),
+                ..Default::default()
+            },
+            "m",
+            raw1,
+            true,
+        )
+        .unwrap();
+        db.save_classification(
+            2,
+            &Classification {
+                category: "Keuangan & Kripto".into(),
+                category_description: "Investasi & Web3".into(),
+                summary: "kripto".into(),
+                ..Default::default()
+            },
+            "m",
+            raw2,
+            true,
+        )
+        .unwrap();
+
+        // Simulate clustering overwriting categories into 1/2 broad clusters
+        db.apply_clusters(
+            &[("Cluster A".into(), "Broad cluster".into())],
+            &[(1, "Cluster A".into()), (2, "Cluster A".into())],
+        )
+        .unwrap();
+        assert_eq!(db.list_categories().len(), 1);
+
+        let (restored, distinct) = db.restore_original_ai_categories().unwrap();
+        assert_eq!((restored, distinct), (2, 2));
+        let cats = db.list_categories();
+        assert_eq!(cats.len(), 2);
+        assert!(cats.iter().any(|c| c.name == "Teknologi & AI" && c.created_by == "ai"));
+        assert!(cats.iter().any(|c| c.name == "Keuangan & Kripto" && c.created_by == "ai"));
+        let (_, fts_hits) = db.list_items(&ItemFilter {
+            search: Some("Kripto".into()),
+            ..Default::default()
+        });
+        assert_eq!(fts_hits, 1);
     }
 }

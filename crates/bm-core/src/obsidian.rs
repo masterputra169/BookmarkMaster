@@ -7,7 +7,7 @@
 //! - Non-destructive updates: anything the user writes below `<!-- BM:AUTO:END -->` is preserved
 //!   verbatim whenever a bookmark is re-classified or re-synced.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,7 @@ const AUTO_START: &str = "<!-- BM:AUTO:START -->";
 const AUTO_END: &str = "<!-- BM:AUTO:END -->";
 const INDEX_MARKER: &str = "<!-- BM:INDEX -->";
 const DEFAULT_USER_NOTES: &str = "\n## Catatan Pribadi\n\n";
+const MIN_ENTITY_MENTIONS: usize = 2;
 
 #[derive(Debug, Clone, Default)]
 pub struct ObsidianSyncSummary {
@@ -107,30 +108,14 @@ pub fn sync_vault_all(db: &Db, settings: &Settings) -> Result<ObsidianSyncSummar
 
     // Maps for building Category MOCs and Entity hub notes.
     // item_note_stem stores the filename stem without `.md` for exact Obsidian `[[Items/...|Title]]` links.
+    // Pass 1: index all items, categories, and raw entity frequencies so singleton entities (< MIN_ENTITY_MENTIONS)
+    // are filtered out before rendering item wikilinks.
     let mut item_links: HashMap<i64, (String, String)> = HashMap::with_capacity(items.len());
     let mut by_category: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
-    let mut by_entity: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
+    let mut raw_entities: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
 
     for it in &items {
         let (stem, display_title) = note_stem_and_title(it);
-        let target_file = items_dir.join(format!("{stem}.md"));
-        let prev_file = existing_by_id.get(&it.id).cloned();
-
-        let copied = if settings.obsidian_copy_media {
-            copy_item_media(it, &media_dir)
-        } else {
-            Vec::new()
-        };
-        summary.media_copied += copied.len();
-
-        let rendered = render_item_markdown(it, &display_title, settings, &copied);
-        let existed = write_non_destructive(&target_file, prev_file.as_deref(), &rendered)?;
-        if existed {
-            summary.notes_updated += 1;
-        } else {
-            summary.notes_written += 1;
-        }
-
         item_links.insert(it.id, (stem, display_title));
         let cat = it
             .category
@@ -145,22 +130,61 @@ pub fn sync_vault_all(db: &Db, settings: &Settings) -> Result<ObsidianSyncSummar
             for ent in &it.entities {
                 let clean = sanitize_note_name(ent, 60);
                 if !clean.is_empty() {
-                    by_entity.entry(clean).or_default().push(it);
+                    raw_entities.entry(clean).or_default().push(it);
                 }
             }
         }
     }
 
-    // Write Category MOCs
+    let by_entity: BTreeMap<String, Vec<&Item>> = raw_entities
+        .into_iter()
+        .filter(|(_, v)| v.len() >= MIN_ENTITY_MENTIONS)
+        .collect();
+    let qualifying_entities: HashSet<String> = by_entity.keys().cloned().collect();
+
+    // Pass 2: write individual item notes using qualifying entity wikilinks.
+    for it in &items {
+        let (stem, display_title) = item_links
+            .get(&it.id)
+            .cloned()
+            .unwrap_or_else(|| note_stem_and_title(it));
+        let target_file = items_dir.join(format!("{stem}.md"));
+        let prev_file = existing_by_id.get(&it.id).cloned();
+
+        let copied = if settings.obsidian_copy_media {
+            copy_item_media(it, &media_dir)
+        } else {
+            Vec::new()
+        };
+        summary.media_copied += copied.len();
+
+        let rendered = render_item_markdown(
+            it,
+            &display_title,
+            settings,
+            &copied,
+            &qualifying_entities,
+        );
+        let existed = write_non_destructive(&target_file, prev_file.as_deref(), &rendered)?;
+        if existed {
+            summary.notes_updated += 1;
+        } else {
+            summary.notes_written += 1;
+        }
+    }
+
+    // Write Category MOCs and prune stale auto-generated MOCs
     let cat_desc: HashMap<String, String> = categories
         .iter()
         .map(|c| (c.name.to_lowercase(), c.description.clone()))
         .collect();
+    let mut active_cats: HashSet<String> = HashSet::with_capacity(by_category.len());
     for (cat_name, cat_items) in &by_category {
         let safe = sanitize_note_name(cat_name, 64);
         if safe.is_empty() {
             continue;
         }
+        active_cats.insert(safe.clone());
         let desc = cat_desc
             .get(&cat_name.to_lowercase())
             .map(String::as_str)
@@ -169,19 +193,31 @@ pub fn sync_vault_all(db: &Db, settings: &Settings) -> Result<ObsidianSyncSummar
         fs::write(cats_dir.join(format!("{safe}.md")), md)?;
         summary.categories_written += 1;
     }
+    prune_stale_index_notes(&cats_dir, &active_cats);
 
-    // Write Entity hub notes
+    // Write qualifying Entity hub notes and prune stale/singleton auto-generated Entity notes
     if settings.obsidian_create_entity_notes {
         for (ent_name, ent_items) in &by_entity {
             let md = render_entity_note(ent_name, ent_items, &item_links);
             fs::write(entities_dir.join(format!("{ent_name}.md")), md)?;
             summary.entities_written += 1;
         }
+        prune_stale_index_notes(&entities_dir, &qualifying_entities);
+    } else if entities_dir.is_dir() {
+        prune_stale_index_notes(&entities_dir, &HashSet::new());
     }
 
-    // Write Dashboard index
-    let dash_md = render_dashboard(&items, &categories, &by_category, &by_entity, &item_links, settings);
+    // Write Dashboard index & default Graph View preset
+    let dash_md = render_dashboard(
+        &items,
+        &categories,
+        &by_category,
+        &by_entity,
+        &item_links,
+        settings,
+    );
     fs::write(target.join("_Dashboard.md"), dash_md)?;
+    ensure_obsidian_graph_preset(settings);
 
     Ok(summary)
 }
@@ -224,20 +260,7 @@ pub fn sync_single_item(db: &Db, item_id: i64, settings: &Settings) -> Result<bo
     let existing_by_id = index_existing_item_files(&items_dir);
     let prev_file = existing_by_id.get(&it.id).cloned();
 
-    if !it.quarantined {
-        let copied = if settings.obsidian_copy_media {
-            copy_item_media(&it, &media_dir)
-        } else {
-            Vec::new()
-        };
-
-        let (stem, display_title) = note_stem_and_title(&it);
-        let target_file = items_dir.join(format!("{stem}.md"));
-        let rendered = render_item_markdown(&it, &display_title, settings, &copied);
-        write_non_destructive(&target_file, prev_file.as_deref(), &rendered)?;
-    }
-
-    // Refresh indexes (Category MOCs, Entities, Dashboard) quickly from SQLite
+    // Build index before writing item note so qualifying_entities is accurate
     let (all_done, _) = db.list_items(&ItemFilter {
         status: Some("done".into()),
         exclude_quarantined: true,
@@ -247,7 +270,7 @@ pub fn sync_single_item(db: &Db, item_id: i64, settings: &Settings) -> Result<bo
     let categories = db.list_categories();
     let mut item_links: HashMap<i64, (String, String)> = HashMap::with_capacity(all_done.len());
     let mut by_category: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
-    let mut by_entity: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
+    let mut raw_entities: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
 
     for row in &all_done {
         let (st, dt) = note_stem_and_title(row);
@@ -264,10 +287,35 @@ pub fn sync_single_item(db: &Db, item_id: i64, settings: &Settings) -> Result<bo
             for ent in &row.entities {
                 let clean = sanitize_note_name(ent, 60);
                 if !clean.is_empty() {
-                    by_entity.entry(clean).or_default().push(row);
+                    raw_entities.entry(clean).or_default().push(row);
                 }
             }
         }
+    }
+
+    let by_entity: BTreeMap<String, Vec<&Item>> = raw_entities
+        .into_iter()
+        .filter(|(_, v)| v.len() >= MIN_ENTITY_MENTIONS)
+        .collect();
+    let qualifying_entities: HashSet<String> = by_entity.keys().cloned().collect();
+
+    if !it.quarantined {
+        let copied = if settings.obsidian_copy_media {
+            copy_item_media(&it, &media_dir)
+        } else {
+            Vec::new()
+        };
+
+        let (stem, display_title) = note_stem_and_title(&it);
+        let target_file = items_dir.join(format!("{stem}.md"));
+        let rendered = render_item_markdown(
+            &it,
+            &display_title,
+            settings,
+            &copied,
+            &qualifying_entities,
+        );
+        write_non_destructive(&target_file, prev_file.as_deref(), &rendered)?;
     }
 
     // Update this item's category MOC + entity notes + dashboard
@@ -291,9 +339,20 @@ pub fn sync_single_item(db: &Db, item_id: i64, settings: &Settings) -> Result<bo
     if settings.obsidian_create_entity_notes {
         for ent in &it.entities {
             let clean = sanitize_note_name(ent, 60);
+            if clean.is_empty() {
+                continue;
+            }
+            let ent_path = entities_dir.join(format!("{clean}.md"));
             if let Some(ent_items) = by_entity.get(&clean) {
                 let md = render_entity_note(&clean, ent_items, &item_links);
-                let _ = fs::write(entities_dir.join(format!("{clean}.md")), md);
+                let _ = fs::write(ent_path, md);
+            } else if ent_path.is_file() {
+                if fs::read_to_string(&ent_path)
+                    .map(|c| c.contains(INDEX_MARKER))
+                    .unwrap_or(false)
+                {
+                    let _ = fs::remove_file(ent_path);
+                }
             }
         }
     }
@@ -319,6 +378,7 @@ fn render_item_markdown(
     display_title: &str,
     settings: &Settings,
     copied_media: &[String],
+    qualifying_entities: &HashSet<String>,
 ) -> String {
     let mut out = String::with_capacity(2048);
 
@@ -444,12 +504,12 @@ fn render_item_markdown(
     if !entity_links.is_empty() {
         out.push_str("entities:\n");
         for (safe, raw) in &entity_links {
-            let wl = if settings.obsidian_create_entity_notes {
-                format!("[[Entities/{safe}|{raw}]]")
+            if settings.obsidian_create_entity_notes && qualifying_entities.contains(safe) {
+                let wl = format!("[[Entities/{safe}|{raw}]]");
+                out.push_str(&format!("  - {}\n", yaml_str(&wl)));
             } else {
-                format!("[[{safe}|{raw}]]")
-            };
-            out.push_str(&format!("  - {}\n", yaml_str(&wl)));
+                out.push_str(&format!("  - {}\n", yaml_str(raw)));
+            }
         }
     }
     out.push_str("---\n");
@@ -552,10 +612,10 @@ fn render_item_markdown(
         let joined: Vec<String> = entity_links
             .iter()
             .map(|(safe, raw)| {
-                if settings.obsidian_create_entity_notes {
+                if settings.obsidian_create_entity_notes && qualifying_entities.contains(safe) {
                     format!("[[Entities/{safe}|{raw}]]")
                 } else {
-                    format!("[[{safe}|{raw}]]")
+                    raw.clone()
                 }
             })
             .collect();
@@ -684,7 +744,6 @@ fn render_entity_note(
     out.push_str(INDEX_MARKER);
     out.push('\n');
     out.push_str(&format!("# {entity_name}\n\n"));
-    out.push_str("← [[_Dashboard|Dashboard Second Brain]]\n\n");
     out.push_str(&format!("Disebut di **{}** bookmark:\n\n", items.len()));
     for it in items {
         let plat = Source::parse(&it.source).label();
@@ -1056,6 +1115,133 @@ fn file_uri(path: &str) -> String {
     }
 }
 
+/// Removes stale auto-generated `.md` files (containing `INDEX_MARKER`) in `dir`
+/// whose filename stem is no longer in `keep_stems`. Never touches user-authored notes.
+fn prune_stale_index_notes(dir: &Path, keep_stems: &HashSet<String>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if keep_stems.contains(stem) {
+            continue;
+        }
+        if fs::read_to_string(&path)
+            .map(|c| c.contains(INDEX_MARKER))
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn folder_query(sub: &str, folder: &str) -> String {
+    if sub.is_empty() {
+        format!("path:{folder}")
+    } else if sub.contains(' ') {
+        format!("path:\"{sub}/{folder}\"")
+    } else {
+        format!("path:{sub}/{folder}")
+    }
+}
+
+/// Writes `.obsidian/graph.json` with a clean, color-coded galaxy preset if none exists yet
+/// or if the existing `graph.json` is still at Obsidian's empty default (`search == ""` and
+/// `colorGroups == []`). Never overwrites user customizations.
+fn ensure_obsidian_graph_preset(settings: &Settings) {
+    let vault = settings.obsidian_vault_dir.trim();
+    if vault.is_empty() {
+        return;
+    }
+    let vault_root = PathBuf::from(vault);
+    if !vault_root.is_dir() {
+        return;
+    }
+    let obsidian_dir = vault_root.join(".obsidian");
+    let graph_path = obsidian_dir.join("graph.json");
+
+    let should_write = if !graph_path.exists() {
+        true
+    } else if let Ok(raw) = fs::read_to_string(&graph_path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let empty_search = v
+                .get("search")
+                .and_then(|s| s.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true);
+            let empty_groups = v
+                .get("colorGroups")
+                .and_then(|g| g.as_array())
+                .map(|a| a.is_empty())
+                .unwrap_or(true);
+            empty_search && empty_groups
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !should_write {
+        return;
+    }
+
+    if fs::create_dir_all(&obsidian_dir).is_err() {
+        return;
+    }
+
+    let sub = settings
+        .obsidian_subfolder
+        .trim()
+        .trim_matches(|c| c == '/' || c == '\\');
+
+    let preset = serde_json::json!({
+        "collapse-filter": true,
+        "search": "-file:_Dashboard",
+        "showTags": false,
+        "showAttachments": false,
+        "hideUnresolved": true,
+        "showOrphans": true,
+        "collapse-color-groups": false,
+        "colorGroups": [
+            {
+                "query": folder_query(sub, "Categories"),
+                "color": { "a": 1, "rgb": 11032055 }
+            },
+            {
+                "query": folder_query(sub, "Entities"),
+                "color": { "a": 1, "rgb": 3462041 }
+            },
+            {
+                "query": folder_query(sub, "Items"),
+                "color": { "a": 1, "rgb": 6333946 }
+            }
+        ],
+        "collapse-display": true,
+        "showArrow": false,
+        "textFadeMultiplier": 0,
+        "nodeSizeMultiplier": 1.15,
+        "lineSizeMultiplier": 0.85,
+        "collapse-forces": true,
+        "centerStrength": 0.15,
+        "repelStrength": 15,
+        "linkStrength": 0.8,
+        "linkDistance": 110,
+        "scale": 0.35,
+        "close": true
+    });
+
+    if let Ok(json_str) = serde_json::to_string_pretty(&preset) {
+        let _ = fs::write(graph_path, json_str);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1069,7 +1255,7 @@ mod tests {
         fs::create_dir_all(&vault_path).unwrap();
 
         let db = Db::open(&db_path).unwrap();
-        let item = NewItem {
+        let item1 = NewItem {
             source: Source::X,
             source_key: "x:12345".into(),
             url: Some("https://x.com/user/status/12345".into()),
@@ -1080,8 +1266,19 @@ mod tests {
             local_media: vec![],
             collection: None,
         };
-        db.insert_items(&[item], None).unwrap();
-        let cls = Classification {
+        let item2 = NewItem {
+            source: Source::TikTok,
+            source_key: "tt:67890".into(),
+            url: Some("https://tiktok.com/@dev/video/67890".into()),
+            text: Some("Optimasi async runtime di Rust".into()),
+            author: Some("@rustacean".into()),
+            saved_at: Some(1_760_000_100),
+            media_kind: MediaKind::Video,
+            local_media: vec![],
+            collection: None,
+        };
+        db.insert_items(&[item1, item2], None).unwrap();
+        let cls1 = Classification {
             category: "Teknologi & AI".into(),
             is_new_category: true,
             category_description: "Catatan AI dan pemrograman".into(),
@@ -1092,13 +1289,32 @@ mod tests {
             language: "id".into(),
             key_points: vec!["Gunakan stdio JSON-RPC".into()],
             actionable_steps: vec!["Buat crate bm-mcp".into()],
-            entities: vec!["Rust".into(), "MCP".into()],
+            entities: vec!["Rust".into(), "SoloEntity".into()],
             ocr_text: String::new(),
             when_useful: "Saat integrasi AI Agent lokal".into(),
             confidence: 0.92,
             ..Default::default()
         };
-        db.save_classification(1, &cls, "xiaomi/mimo-v2.6-pro", "{}", true)
+        let cls2 = Classification {
+            category: "Teknologi & AI".into(),
+            is_new_category: false,
+            category_description: "Catatan AI dan pemrograman".into(),
+            subcategory: "Rust".into(),
+            tags: vec!["rust".into()],
+            summary: "Optimasi performa aplikasi desktop Rust".into(),
+            content_type: "tutorial".into(),
+            language: "id".into(),
+            key_points: vec!["Zero-copy parsing".into()],
+            actionable_steps: vec!["Pakai rayon".into()],
+            entities: vec!["Rust".into()],
+            ocr_text: String::new(),
+            when_useful: "Saat tuning throughput".into(),
+            confidence: 0.90,
+            ..Default::default()
+        };
+        db.save_classification(1, &cls1, "xiaomi/mimo-v2.6-pro", "{}", true)
+            .unwrap();
+        db.save_classification(2, &cls2, "xiaomi/mimo-v2.6-pro", "{}", true)
             .unwrap();
 
         let mut settings = Settings::default();
@@ -1107,70 +1323,146 @@ mod tests {
         settings.obsidian_create_entity_notes = true;
 
         let res1 = sync_vault_all(&db, &settings).unwrap();
-        assert_eq!(res1.notes_written, 1);
+        assert_eq!(res1.notes_written, 2);
         assert_eq!(res1.categories_written, 1);
-        assert_eq!(res1.entities_written, 2);
+        assert_eq!(
+            res1.entities_written, 1,
+            "only entities with >= MIN_ENTITY_MENTIONS should become hub pages"
+        );
 
-        // Verify Dashboard, Category MOC, and Entity notes exist
+        // Verify Dashboard, Category MOC, qualifying Entity note, and Graph preset exist
         let root = vault_path.join("BookmarkMaster");
         assert!(root.join("_Dashboard.md").exists());
         assert!(root.join("Categories").join("Teknologi & AI.md").exists());
         assert!(root.join("Entities").join("Rust.md").exists());
+        assert!(
+            !root.join("Entities").join("SoloEntity.md").exists(),
+            "singleton entities must not generate Entity pages"
+        );
+        let rust_entity_md = fs::read_to_string(root.join("Entities").join("Rust.md")).unwrap();
+        assert!(
+            !rust_entity_md.contains("[[_Dashboard"),
+            "entity notes must not link back to _Dashboard"
+        );
 
-        // Append personal note to the generated item file
+        let graph_path = vault_path.join(".obsidian").join("graph.json");
+        assert!(graph_path.exists());
+        let graph_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&graph_path).unwrap()).unwrap();
+        assert_eq!(graph_val["search"], "-file:_Dashboard");
+        assert_eq!(graph_val["hideUnresolved"], true);
+        assert_eq!(graph_val["colorGroups"].as_array().unwrap().len(), 3);
+
+        // Create stale auto-generated notes & a user-authored note, plus customize graph.json
+        fs::write(
+            root.join("Entities").join("OldSingleton.md"),
+            "<!-- BM:INDEX -->\nstale entity",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Categories").join("OldCluster.md"),
+            "<!-- BM:INDEX -->\nstale cat",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Entities").join("MyCustomNote.md"),
+            "# Catatan User\nJangan hapus!",
+        )
+        .unwrap();
+        let mut custom_graph = graph_val.clone();
+        custom_graph["search"] = serde_json::json!("path:BookmarkMaster/Categories");
+        fs::write(
+            &graph_path,
+            serde_json::to_string_pretty(&custom_graph).unwrap(),
+        )
+        .unwrap();
+
+        // Append personal note to item 1
         let items_dir = root.join("Items");
         let item_file = fs::read_dir(&items_dir)
             .unwrap()
             .flatten()
-            .next()
-            .unwrap()
-            .path();
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("BM-0001"))
+            })
+            .unwrap();
         let mut content = fs::read_to_string(&item_file).unwrap();
         assert!(content.contains("[[Entities/Rust|Rust]]"));
+        assert!(!content.contains("[[Entities/SoloEntity"));
+        assert!(content.contains("SoloEntity"));
         assert!(content.contains("[[Categories/Teknologi & AI|Teknologi & AI]]"));
         content.push_str("Ini catatan pribadiku yang penting banget!\n");
         fs::write(&item_file, content).unwrap();
 
         // Re-sync with an updated summary (which changes the filename slug!)
-        let mut cls2 = cls.clone();
-        cls2.summary = "Judul Baru Setelah Klasifikasi Ulang".into();
-        db.save_classification(1, &cls2, "xiaomi/mimo-v2.6-pro", "{}", true)
+        let mut cls1_updated = cls1.clone();
+        cls1_updated.summary = "Judul Baru Setelah Klasifikasi Ulang".into();
+        db.save_classification(1, &cls1_updated, "xiaomi/mimo-v2.6-pro", "{}", true)
             .unwrap();
 
         let res2 = sync_vault_all(&db, &settings).unwrap();
-        assert_eq!(res2.notes_updated, 1);
+        assert_eq!(res2.notes_updated, 2);
+        assert!(!root.join("Entities").join("OldSingleton.md").exists());
+        assert!(!root.join("Categories").join("OldCluster.md").exists());
+        assert!(
+            root.join("Entities").join("MyCustomNote.md").exists(),
+            "user-authored notes without INDEX_MARKER must never be pruned"
+        );
+        let graph_after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&graph_path).unwrap()).unwrap();
+        assert_eq!(
+            graph_after["search"],
+            "path:BookmarkMaster/Categories",
+            "customized graph.json must not be overwritten"
+        );
 
         let files: Vec<PathBuf> = fs::read_dir(&items_dir)
             .unwrap()
             .flatten()
             .map(|e| e.path())
             .collect();
-        assert_eq!(files.len(), 1, "old renamed file must be cleaned up");
-        let updated = fs::read_to_string(&files[0]).unwrap();
+        assert_eq!(files.len(), 2, "old renamed file must be cleaned up");
+        let item1_after = files
+            .iter()
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("BM-0001"))
+            })
+            .unwrap();
+        let updated = fs::read_to_string(item1_after).unwrap();
         assert!(updated.contains("Judul Baru Setelah Klasifikasi Ulang"));
         assert!(
             updated.contains("Ini catatan pribadiku yang penting banget!"),
             "user notes below BM:AUTO:END must be preserved across rename/re-sync"
         );
 
-        // Quarantining the item must exclude it from hybrid_search & move note into _Quarantine/
+        // Quarantining item 1 must exclude it from hybrid_search & move note into _Quarantine/
         db.set_quarantined(1, true);
         assert!(db.hybrid_search(None, "Judul Baru", None, 10).is_empty());
         assert_eq!(db.count_suspicious(), 1);
         sync_single_item(&db, 1, &settings).unwrap();
-        assert_eq!(fs::read_dir(&items_dir).unwrap().flatten().count(), 0);
+        assert_eq!(fs::read_dir(&items_dir).unwrap().flatten().count(), 1);
         assert_eq!(fs::read_dir(root.join("_Quarantine")).unwrap().flatten().count(), 1);
 
         // Releasing quarantine must restore note & keep user notes intact
         db.set_quarantined(1, false);
         sync_single_item(&db, 1, &settings).unwrap();
-        let restored: Vec<PathBuf> = fs::read_dir(&items_dir)
+        let restored_item1 = fs::read_dir(&items_dir)
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .collect();
-        assert_eq!(restored.len(), 1);
-        assert!(fs::read_to_string(&restored[0])
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("BM-0001"))
+            })
+            .unwrap();
+        assert_eq!(fs::read_dir(&items_dir).unwrap().flatten().count(), 2);
+        assert!(fs::read_to_string(&restored_item1)
             .unwrap()
             .contains("Ini catatan pribadiku yang penting banget!"));
 
