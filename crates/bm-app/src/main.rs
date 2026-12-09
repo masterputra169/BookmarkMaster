@@ -26,6 +26,43 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if std::env::args().any(|a| a == "--install-antigravity") {
+        let db = bm_core::db::Db::open(&paths.db)
+            .expect("gagal membuka database BookmarkMaster");
+        let settings = db.load_settings();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let mcp_exe = exe_dir.join("bookmark-master-mcp.exe");
+        let vault_opt = {
+            let v = settings.obsidian_vault_dir.trim();
+            if v.is_empty() {
+                None
+            } else {
+                Some(std::path::PathBuf::from(v))
+            }
+        };
+        if let Err(e) = bm_core::agent_setup::install_mcp_config(
+            bm_core::agent_setup::AgentTarget::Antigravity,
+            &mcp_exe,
+            vault_opt.as_deref(),
+            true,
+        ) {
+            eprintln!("Gagal memasang konfigurasi MCP Antigravity: {e:#}");
+            std::process::exit(1);
+        }
+        if let Err(e) = bm_core::agent_setup::install_antigravity_plugin(
+            &db,
+            &settings,
+            Some(include_bytes!("../assets/icon_256.png")),
+        ) {
+            eprintln!("Gagal membuat plugin Second Brain Antigravity: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // Bounded crash log in %LOCALAPPDATA%\BookmarkMaster\crash.log
     let log_dir = paths.data_dir.clone();
     let prev = std::panic::take_hook();

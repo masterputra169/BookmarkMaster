@@ -151,6 +151,42 @@ async fn handle_request(db: &Db, method: &str, params: &Value) -> Result<Value, 
                     "name": "brain_stats",
                     "description": "Get summary statistics of the BookmarkMaster Second Brain (total bookmarks, deep-extracted items, categories, sources).",
                     "inputSchema": { "type": "object", "properties": {} }
+                },
+                {
+                    "name": "read_vault_note",
+                    "description": "Read a Markdown or text note safely inside the user's configured Obsidian Vault (pure-Rust, no Node.js required; blocks path traversal and hidden directories).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Relative path inside the Obsidian Vault (e.g. '_Dashboard.md', 'Categories/Alat AI Coding.md', or 'Projects/MyNote.md')." }
+                        },
+                        "required": ["path"]
+                    }
+                },
+                {
+                    "name": "append_personal_note",
+                    "description": "Safely append a timestamped personal note or takeaway below <!-- BM:AUTO:END --> on a bookmark's Obsidian Markdown note so it is never overwritten by future BookmarkMaster syncs.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "integer", "description": "Bookmark numeric ID." },
+                            "note": { "type": "string", "description": "Personal note, insight, or follow-up text to append." }
+                        },
+                        "required": ["id", "note"]
+                    }
+                },
+                {
+                    "name": "create_vault_note",
+                    "description": "Create, append to, or overwrite a Markdown note in user folders of the configured Obsidian Vault (e.g. 'Projects/' or 'Notes/'). Refuses BookmarkMaster auto-managed folders.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Relative .md path inside a user folder (e.g. 'Projects/MCP-Plan.md')." },
+                            "content": { "type": "string", "description": "Markdown note content." },
+                            "mode": { "type": "string", "enum": ["create", "append", "overwrite"], "description": "Write mode (default: 'create')." }
+                        },
+                        "required": ["path", "content"]
+                    }
                 }
             ]
         })),
@@ -297,6 +333,43 @@ async fn call_tool(db: &Db, name: &str, args: &Value) -> Result<Value, (i32, Str
             }))
         }
         "brain_stats" => Ok(build_stats_json(db)),
+        "read_vault_note" => {
+            let path = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (-32602, "Parameter 'path' wajib diisi".to_string()))?;
+            let settings = db.load_settings();
+            bm_core::obsidian::read_vault_note(&settings, path)
+                .map_err(|e| (-32602, format!("{e:#}")))
+        }
+        "append_personal_note" => {
+            let id = args["id"]
+                .as_i64()
+                .ok_or_else(|| (-32602, "Parameter 'id' harus integer".to_string()))?;
+            let note = args["note"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (-32602, "Parameter 'note' wajib diisi".to_string()))?;
+            let settings = db.load_settings();
+            bm_core::obsidian::append_personal_note(db, &settings, id, note)
+                .map_err(|e| (-32602, format!("{e:#}")))
+        }
+        "create_vault_note" => {
+            let path = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (-32602, "Parameter 'path' wajib diisi".to_string()))?;
+            let content = args["content"]
+                .as_str()
+                .ok_or_else(|| (-32602, "Parameter 'content' wajib diisi".to_string()))?;
+            let mode = args["mode"].as_str().unwrap_or("create");
+            let settings = db.load_settings();
+            bm_core::obsidian::create_vault_note(&settings, path, content, mode)
+                .map_err(|e| (-32602, format!("{e:#}")))
+        }
         _ => Err((-32601, format!("Unknown tool: {name}"))),
     }
 }

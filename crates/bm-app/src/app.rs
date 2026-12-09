@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bm_core::agent_setup::{self, AgentStatus, AgentTarget};
 use bm_core::antigravity::{self, AntigravityStatus};
 use bm_core::core::UiSnapshot;
 use bm_core::db::ItemFilter;
@@ -22,6 +23,8 @@ use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, ScrollArea, Stro
 
 use crate::i18n::Lang;
 use crate::theme::{self, BtnVariant, Icon, Palette};
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon_256.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -126,6 +129,10 @@ pub struct BookmarkMasterApp {
     antigravity_testing: bool,
     antigravity_test_result: Arc<Mutex<Option<Result<AntigravityStatus, String>>>>,
     antigravity_models: Vec<String>,
+
+    // One-click AI agent MCP & plugin setup (cached; refreshed only on install click)
+    agent_status: AgentStatus,
+    include_obsidian_mcp: bool,
 }
 
 impl BookmarkMasterApp {
@@ -147,6 +154,7 @@ impl BookmarkMasterApp {
         };
         let initial = Arc::new(core.build_ui_snapshot(&filter, None));
         let key_has_saved = secrets::openrouter_key().is_some();
+        let agent_status = agent_setup::detect_agent_status();
 
             let initial_ver = initial.db_version;
             Self {
@@ -202,6 +210,8 @@ impl BookmarkMasterApp {
             antigravity_testing: false,
             antigravity_test_result: Arc::new(Mutex::new(None)),
             antigravity_models: Vec::new(),
+            agent_status,
+            include_obsidian_mcp: true,
         }
     }
 
@@ -3216,23 +3226,205 @@ impl BookmarkMasterApp {
 
             ui.add_space(12.0);
 
-            // Card 4: MCP Server Integration for AI Agents
+            // Card 4: AI Agent & MCP Server 1-Click Integration
             theme::full_width_card(ui, p, |ui| {
-                ui.label(RichText::new(lang.t("MCP Server lokal untuk AI Agent", "Local MCP server for AI agents")).font(theme::font_semibold(15.0)).color(p.text));
+                let exe_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|d| d.parent().map(|x| x.to_path_buf()))
+                    .unwrap_or_else(|| PathBuf::from(r"A:\BookMark Master"));
+                let mcp_exe = exe_dir.join("bookmark-master-mcp.exe");
+                let vault_opt = {
+                    let v = self.draft_settings.obsidian_vault_dir.trim();
+                    if v.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(v))
+                    }
+                };
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(lang.t("Integrasi AI Agent & MCP Server", "AI agent & MCP server integration"))
+                            .font(theme::font_semibold(15.0))
+                            .color(p.text),
+                    );
+                    let pill = |ui: &mut Ui, label: &str, ok: bool| {
+                        theme::status_pill(
+                            ui,
+                            label,
+                            if ok { p.ok } else { p.muted },
+                            if ok { p.ok_soft } else { p.input_bg },
+                            false,
+                        );
+                    };
+                    pill(ui, if self.agent_status.antigravity_mcp_installed { "Antigravity MCP ✓" } else { "Antigravity MCP" }, self.agent_status.antigravity_mcp_installed);
+                    pill(ui, if self.agent_status.antigravity_plugin_installed { "Plugin Second Brain ✓" } else { "Plugin Second Brain" }, self.agent_status.antigravity_plugin_installed);
+                    pill(ui, if self.agent_status.claude_code_mcp_installed { "Claude Code ✓" } else { "Claude Code" }, self.agent_status.claude_code_mcp_installed);
+                    pill(ui, if self.agent_status.claude_desktop_mcp_installed { "Claude Desktop ✓" } else { "Claude Desktop" }, self.agent_status.claude_desktop_mcp_installed);
+                });
                 ui.label(
                     RichText::new(lang.t(
-                        "Salin konfigurasi JSON ini ke Antigravity, Claude Desktop, Cursor, atau Codex agar AI Agent dapat mencari Second Brain bookmark Anda.",
-                        "Add this JSON config to Antigravity, Claude Desktop, Cursor, or Codex so AI agents can query your bookmark Second Brain directly.",
+                        "Pasang MCP bookmark-master (+ plugin otomatis Antigravity agar asisten mengecek bookmark Anda pada prompt biasa tanpa perlu menyebut BookmarkMaster) dalam 1 klik.",
+                        "Install the bookmark-master MCP (+ Antigravity auto-consultation plugin so assistants check your bookmarks automatically on everyday prompts) in 1 click.",
                     ))
                     .font(theme::font_regular(12.0))
                     .color(p.muted),
                 );
                 ui.add_space(8.0);
-                let exe_dir = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                    .unwrap_or_else(|| PathBuf::from(r"A:\BookMark Master"));
-                let mcp_exe = exe_dir.join("bookmark-master-mcp.exe");
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.include_obsidian_mcp,
+                        lang.t(
+                            "Sertakan MCP Obsidian (@bitbonsai/mcpvault@0.15.0)",
+                            "Include Obsidian MCP (@bitbonsai/mcpvault@0.15.0)",
+                        ),
+                    );
+                    ui.label(
+                        RichText::new(lang.t(
+                            "· bookmark-master-mcp.exe sudah punya 3 tool Obsidian Pure-Rust (tanpa Node.js)",
+                            "· bookmark-master-mcp.exe already includes 3 pure-Rust Obsidian tools (no Node.js required)",
+                        ))
+                        .font(theme::font_regular(11.0))
+                        .color(p.muted),
+                    );
+                });
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    if theme::anim_button(
+                        ui,
+                        "install_agy_all",
+                        lang.t("Pasang ke Antigravity (MCP + Plugin)", "Install to Antigravity (MCP + Plugin)"),
+                        Some(Icon::Sparkles),
+                        BtnVariant::Primary,
+                        32.0,
+                        true,
+                        false,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        match agent_setup::install_mcp_config(
+                            AgentTarget::Antigravity,
+                            &mcp_exe,
+                            vault_opt.as_deref(),
+                            self.include_obsidian_mcp,
+                        )
+                        .and_then(|_| {
+                            agent_setup::install_antigravity_plugin(
+                                &self.core.db,
+                                &self.draft_settings,
+                                Some(APP_ICON_PNG),
+                            )
+                        }) {
+                            Ok(sum) => {
+                                self.agent_status = agent_setup::detect_agent_status();
+                                self.push_toast(
+                                    false,
+                                    match lang {
+                                        Lang::Id => format!(
+                                            "Antigravity MCP & Plugin Second Brain terpasang ({} kategori) — refresh MCP di Antigravity",
+                                            sum.categories_indexed
+                                        ),
+                                        Lang::En => format!(
+                                            "Antigravity MCP & Second Brain plugin installed ({} categories) — refresh MCP in Antigravity",
+                                            sum.categories_indexed
+                                        ),
+                                    },
+                                );
+                            }
+                            Err(e) => self.push_toast(true, format!("{}: {e:#}", lang.t("Gagal pasang ke Antigravity", "Failed to install to Antigravity"))),
+                        }
+                    }
+
+                    if theme::anim_button(
+                        ui,
+                        "refresh_agy_plugin",
+                        lang.t("Refresh Plugin Second Brain", "Refresh Second Brain Plugin"),
+                        Some(Icon::Refresh),
+                        BtnVariant::Secondary,
+                        32.0,
+                        true,
+                        false,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        match agent_setup::install_antigravity_plugin(
+                            &self.core.db,
+                            &self.draft_settings,
+                            Some(APP_ICON_PNG),
+                        ) {
+                            Ok(sum) => {
+                                self.agent_status = agent_setup::detect_agent_status();
+                                self.push_toast(
+                                    false,
+                                    match lang {
+                                        Lang::Id => format!("Plugin Second Brain diperbarui ({} kategori aktif)", sum.categories_indexed),
+                                        Lang::En => format!("Second Brain plugin refreshed ({} active categories)", sum.categories_indexed),
+                                    },
+                                );
+                            }
+                            Err(e) => self.push_toast(true, format!("{}: {e:#}", lang.t("Gagal refresh plugin", "Failed to refresh plugin"))),
+                        }
+                    }
+
+                    for (btn_id, target, label_id, label_en) in [
+                        ("install_claude_code", AgentTarget::ClaudeCode, "Pasang ke Claude Code", "Install to Claude Code"),
+                        ("install_claude_desktop", AgentTarget::ClaudeDesktop, "Pasang ke Claude Desktop", "Install to Claude Desktop"),
+                    ] {
+                        if theme::anim_button(
+                            ui,
+                            btn_id,
+                            lang.t(label_id, label_en),
+                            Some(Icon::Link),
+                            BtnVariant::Secondary,
+                            32.0,
+                            true,
+                            false,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            match agent_setup::install_mcp_config(
+                                target,
+                                &mcp_exe,
+                                vault_opt.as_deref(),
+                                self.include_obsidian_mcp,
+                            ) {
+                                Ok(cfg_p) => {
+                                    self.agent_status = agent_setup::detect_agent_status();
+                                    self.push_toast(
+                                        false,
+                                        format!("{}: {}", lang.t("MCP terpasang di", "MCP installed to"), cfg_p.display()),
+                                    );
+                                }
+                                Err(e) => self.push_toast(true, format!("{}: {e:#}", lang.t("Gagal pasang MCP", "Failed to install MCP"))),
+                            }
+                        }
+                    }
+
+                    if theme::anim_button(
+                        ui,
+                        "copy_agents_rule",
+                        lang.t("Salin Rule AGENTS.md", "Copy AGENTS.md Rule"),
+                        Some(Icon::Check),
+                        BtnVariant::Ghost,
+                        32.0,
+                        true,
+                        false,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        let rule = agent_setup::render_agent_rules_markdown(&self.core.db, &self.draft_settings);
+                        ctx.copy_text(rule);
+                        self.push_toast(false, lang.t("Rule AGENTS.md dinamis disalin ke clipboard", "Dynamic AGENTS.md rule copied to clipboard"));
+                    }
+                });
+
+                ui.add_space(10.0);
                 let escaped = mcp_exe.display().to_string().replace('\\', "\\\\");
                 let cfg_json = format!(
                     "{{\n  \"mcpServers\": {{\n    \"bookmark-master\": {{\n      \"command\": \"{escaped}\"\n    }}\n  }}\n}}"
@@ -3255,7 +3447,7 @@ impl BookmarkMasterApp {
                         self.push_toast(false, lang.t("Konfigurasi MCP disalin ke clipboard", "MCP configuration copied to clipboard"));
                     }
                     ui.label(
-                        RichText::new("Tools: search_bookmarks, get_bookmark, list_categories, list_bookmarks_by_category, brain_stats")
+                        RichText::new("Tools (8): search_bookmarks, get_bookmark, list_categories, list_bookmarks_by_category, brain_stats, read_vault_note, append_personal_note, create_vault_note")
                             .font(theme::font_mono(11.0))
                             .color(p.muted),
                     );

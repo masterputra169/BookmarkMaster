@@ -5,6 +5,7 @@
 //! official Antigravity CLI) → **cluster** (embeddings + spherical k-means++, AI-named categories).
 //! Everything is persisted in SQLite and observable through [`core::Core`] for the GUI monitor.
 
+pub mod agent_setup;
 pub mod ai;
 pub mod antigravity;
 pub mod classifier;

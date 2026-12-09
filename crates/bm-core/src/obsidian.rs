@@ -1242,6 +1242,317 @@ fn ensure_obsidian_graph_preset(settings: &Settings) {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Pure-Rust Vault Read / Write Tools (exposed via bookmark-master-mcp.exe)
+// -----------------------------------------------------------------------------
+
+const MAX_VAULT_READ_BYTES: usize = 200_000;
+
+/// Resolves a relative path strictly inside the configured Obsidian Vault root,
+/// blocking traversal (`..`), absolute/drive paths, dotfiles/dirs (`.obsidian`, `.git`),
+/// `node_modules`, and non-allowed extensions.
+fn resolve_safe_vault_path(
+    settings: &Settings,
+    rel_path: &str,
+    allowed_exts: &[&str],
+) -> Result<(PathBuf, PathBuf, String)> {
+    let vault = settings.obsidian_vault_dir.trim();
+    if vault.is_empty() {
+        return Err(anyhow!(
+            "Folder Obsidian Vault belum dikonfigurasi di BookmarkMaster."
+        ));
+    }
+    let vault_root = PathBuf::from(vault);
+    if !vault_root.is_dir() {
+        return Err(anyhow!(
+            "Folder Obsidian Vault tidak ditemukan: {}",
+            vault_root.display()
+        ));
+    }
+    let canon_root = fs::canonicalize(&vault_root)
+        .with_context(|| format!("Gagal mengakses root Vault {}", vault_root.display()))?;
+
+    let normalized = rel_path.trim().replace('\\', "/");
+    let trimmed = normalized.trim_start_matches('/');
+    if normalized.is_empty() || normalized.starts_with('/') {
+        return Err(anyhow!("Path harus berupa path relatif di dalam Vault (bukan absolut)."));
+    }
+
+    let mut clean_segments: Vec<String> = Vec::new();
+    let mut rel_buf = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(os) => {
+                let seg = os
+                    .to_str()
+                    .ok_or_else(|| anyhow!("Path mengandung karakter tidak valid."))?;
+                if seg.starts_with('.') || seg.eq_ignore_ascii_case("node_modules") {
+                    return Err(anyhow!(
+                        "Akses ditolak ke folder/file tersembunyi atau sistem: {seg}"
+                    ));
+                }
+                clean_segments.push(seg.to_string());
+                rel_buf.push(seg);
+            }
+            _ => {
+                return Err(anyhow!(
+                    "Path tidak valid (path traversal atau prefix drive dilarang): {rel_path}"
+                ));
+            }
+        }
+    }
+    if clean_segments.is_empty() {
+        return Err(anyhow!("Path file tidak boleh kosong."));
+    }
+
+    let ext = rel_buf
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !allowed_exts.iter().any(|a| *a == ext) {
+        return Err(anyhow!(
+            "Ekstensi '.{ext}' tidak diizinkan (hanya: {}).",
+            allowed_exts.join(", ")
+        ));
+    }
+
+    let full_target = canon_root.join(&rel_buf);
+    let clean_rel = clean_segments.join("/");
+    Ok((canon_root, full_target, clean_rel))
+}
+
+/// True if `clean_rel_posix` points inside BookmarkMaster's auto-managed folders/files
+/// (`_Dashboard.md`, `Items/`, `Categories/`, `Entities/`, `_Quarantine/`, `_Media/`).
+fn is_managed_bm_path(settings: &Settings, clean_rel_posix: &str) -> bool {
+    let sub = settings
+        .obsidian_subfolder
+        .trim()
+        .trim_matches(|c| c == '/' || c == '\\')
+        .replace('\\', "/");
+    let inner = if sub.is_empty() {
+        clean_rel_posix
+    } else {
+        let prefix = format!("{sub}/");
+        if clean_rel_posix.len() >= prefix.len()
+            && clean_rel_posix[..prefix.len()].eq_ignore_ascii_case(&prefix)
+        {
+            &clean_rel_posix[prefix.len()..]
+        } else {
+            return false;
+        }
+    };
+
+    let lower = inner.to_ascii_lowercase();
+    lower == "_dashboard.md"
+        || lower.starts_with("items/")
+        || lower.starts_with("categories/")
+        || lower.starts_with("entities/")
+        || lower.starts_with("_quarantine/")
+        || lower.starts_with("_media/")
+}
+
+/// Reads a Markdown or text note safely inside the user's Obsidian Vault (UTF-8, capped at 200 KB).
+pub fn read_vault_note(settings: &Settings, rel_path: &str) -> Result<serde_json::Value> {
+    let (canon_root, full_target, clean_rel) =
+        resolve_safe_vault_path(settings, rel_path, &["md", "markdown", "txt"])?;
+    if !full_target.exists() {
+        return Err(anyhow!("Catatan tidak ditemukan di Vault: {clean_rel}"));
+    }
+    let canon_file = fs::canonicalize(&full_target)
+        .with_context(|| format!("Gagal membuka catatan: {clean_rel}"))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(anyhow!("Akses ditolak: target keluar dari folder Vault."));
+    }
+    if !canon_file.is_file() {
+        return Err(anyhow!("Path bukan file biasa: {clean_rel}"));
+    }
+
+    let bytes = fs::read(&canon_file)
+        .with_context(|| format!("Gagal membaca file {clean_rel}"))?;
+    let total_bytes = bytes.len();
+    let truncated = total_bytes > MAX_VAULT_READ_BYTES;
+    let slice = if truncated {
+        &bytes[..MAX_VAULT_READ_BYTES]
+    } else {
+        &bytes[..]
+    };
+    let content = String::from_utf8_lossy(slice).into_owned();
+
+    Ok(serde_json::json!({
+        "path": clean_rel,
+        "bytes": total_bytes,
+        "truncated": truncated,
+        "content": content,
+    }))
+}
+
+/// Safely appends a timestamped personal note below `<!-- BM:AUTO:END -->` on a bookmark's
+/// Obsidian note so it is never overwritten by subsequent BookmarkMaster syncs.
+pub fn append_personal_note(
+    db: &Db,
+    settings: &Settings,
+    item_id: i64,
+    note_text: &str,
+) -> Result<serde_json::Value> {
+    let clean_note = note_text.trim();
+    if clean_note.is_empty() {
+        return Err(anyhow!("Parameter 'note' tidak boleh kosong."));
+    }
+    let it = db
+        .get_item(item_id)
+        .ok_or_else(|| anyhow!("Bookmark #{item_id} tidak ditemukan di database."))?;
+    if it.quarantined {
+        return Err(anyhow!(
+            "Bookmark #{item_id} sedang dikarantina (hoaks) dan tidak dapat diubah lewat MCP."
+        ));
+    }
+    if it.status != "done" {
+        return Err(anyhow!(
+            "Bookmark #{item_id} belum selesai diklasifikasi (status: {}).",
+            it.status
+        ));
+    }
+
+    let target = resolve_target_dir(settings)?;
+    let items_dir = target.join("Items");
+    fs::create_dir_all(&items_dir)?;
+
+    let mut existing = index_existing_item_files(&items_dir);
+    let file_path = match existing.remove(&item_id) {
+        Some(p) => p,
+        None => {
+            sync_single_item(db, item_id, settings)?;
+            index_existing_item_files(&items_dir)
+                .remove(&item_id)
+                .ok_or_else(|| {
+                    anyhow!("Gagal membuat/menemukan catatan Obsidian untuk Bookmark #{item_id}.")
+                })?
+        }
+    };
+
+    let old = fs::read_to_string(&file_path)
+        .with_context(|| format!("Gagal membaca {}", file_path.display()))?;
+    let stamp = Local::now().format("%Y-%m-%d %H:%M");
+    let entry = format!("- [{stamp}] {clean_note}");
+
+    let mut updated = if let Some(idx) = old.find(AUTO_END) {
+        let head = &old[..idx + AUTO_END.len()];
+        let tail = old[idx + AUTO_END.len()..].trim_end();
+        if tail.is_empty() {
+            format!("{head}\n{DEFAULT_USER_NOTES}{entry}\n")
+        } else if tail.contains("## Catatan Pribadi") {
+            format!("{head}\n{tail}\n{entry}\n")
+        } else {
+            format!("{head}\n{tail}\n{DEFAULT_USER_NOTES}{entry}\n")
+        }
+    } else {
+        let trimmed = old.trim_end();
+        if trimmed.contains("## Catatan Pribadi") {
+            format!("{trimmed}\n{entry}\n")
+        } else {
+            format!("{trimmed}\n\n{AUTO_END}\n{DEFAULT_USER_NOTES}{entry}\n")
+        }
+    };
+
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    fs::write(&file_path, &updated)
+        .with_context(|| format!("Gagal menulis {}", file_path.display()))?;
+
+    let rel_display = resolve_safe_root_rel(settings, &file_path)
+        .unwrap_or_else(|| file_path.display().to_string());
+
+    Ok(serde_json::json!({
+        "bookmark_id": item_id,
+        "path": rel_display,
+        "appended": true,
+    }))
+}
+
+fn resolve_safe_root_rel(settings: &Settings, full_path: &Path) -> Option<String> {
+    let vault_root = fs::canonicalize(settings.obsidian_vault_dir.trim()).ok()?;
+    let canon_file = fs::canonicalize(full_path).ok()?;
+    canon_file
+        .strip_prefix(&vault_root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+}
+
+/// Creates, appends, or overwrites a user Markdown note inside non-managed folders of the Vault
+/// (e.g., `Projects/`, `Notes/`, `Research/`). Blocks auto-managed BookmarkMaster directories.
+pub fn create_vault_note(
+    settings: &Settings,
+    rel_path: &str,
+    content: &str,
+    mode: &str,
+) -> Result<serde_json::Value> {
+    let mode_norm = match mode.trim() {
+        "" | "create" => "create",
+        "append" => "append",
+        "overwrite" => "overwrite",
+        other => {
+            return Err(anyhow!(
+                "Parameter 'mode' tidak valid: '{other}' (gunakan: create, append, atau overwrite)."
+            ));
+        }
+    };
+
+    let (canon_root, full_target, clean_rel) =
+        resolve_safe_vault_path(settings, rel_path, &["md"])?;
+    if is_managed_bm_path(settings, &clean_rel) {
+        return Err(anyhow!(
+            "Folder/file '{clean_rel}' dikelola otomatis oleh BookmarkMaster. Gunakan 'append_personal_note' untuk menambah catatan pada bookmark, atau simpan catatan baru di folder pribadi seperti 'Projects/' atau 'Notes/'."
+        ));
+    }
+
+    let parent = full_target
+        .parent()
+        .ok_or_else(|| anyhow!("Parent directory tidak valid."))?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Gagal membuat folder {}", parent.display()))?;
+    let canon_parent = fs::canonicalize(parent)
+        .with_context(|| format!("Gagal memverifikasi folder {}", parent.display()))?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(anyhow!(
+            "Akses ditolak: folder tujuan berada di luar batas Vault."
+        ));
+    }
+
+    if mode_norm == "create" && full_target.exists() {
+        return Err(anyhow!(
+            "Catatan sudah ada: {clean_rel}. Gunakan mode 'append' atau 'overwrite' bila ingin mengubahnya."
+        ));
+    }
+
+    let final_bytes = if mode_norm == "append" && full_target.exists() {
+        let prev = fs::read_to_string(&full_target)
+            .with_context(|| format!("Gagal membaca {clean_rel}"))?;
+        let mut combined = prev.trim_end_matches(['\r', '\n']).to_string();
+        if !combined.is_empty() && !content.is_empty() {
+            combined.push_str("\n\n");
+        }
+        combined.push_str(content);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        fs::write(&full_target, combined.as_bytes())
+            .with_context(|| format!("Gagal menulis {clean_rel}"))?;
+        combined.len()
+    } else {
+        fs::write(&full_target, content.as_bytes())
+            .with_context(|| format!("Gagal menulis {clean_rel}"))?;
+        content.len()
+    };
+
+    Ok(serde_json::json!({
+        "path": clean_rel,
+        "mode": mode_norm,
+        "bytes": final_bytes,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1465,6 +1776,83 @@ mod tests {
         assert!(fs::read_to_string(&restored_item1)
             .unwrap()
             .contains("Ini catatan pribadiku yang penting banget!"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vault_note_tools_enforce_path_jail_and_preserve_personal_notes() {
+        let tmp = std::env::temp_dir().join(format!("bm_obs_tools_{}", uuid::Uuid::new_v4()));
+        let db_path = tmp.join("test.db");
+        let vault_path = tmp.join("Vault");
+        fs::create_dir_all(&vault_path).unwrap();
+
+        let db = Db::open(&db_path).unwrap();
+        let item = NewItem {
+            source: Source::X,
+            source_key: "x:999".into(),
+            url: Some("https://x.com/dev/status/999".into()),
+            text: Some("Rust MCP tutorial".into()),
+            author: Some("@dev".into()),
+            saved_at: Some(1_760_000_000),
+            media_kind: MediaKind::Text,
+            local_media: vec![],
+            collection: None,
+        };
+        db.insert_items(&[item], None).unwrap();
+        let cls = Classification {
+            category: "Alat AI Coding".into(),
+            is_new_category: true,
+            category_description: "Tools coding".into(),
+            subcategory: "MCP".into(),
+            tags: vec!["rust".into()],
+            summary: "Tutorial Rust MCP Server".into(),
+            content_type: "tutorial".into(),
+            language: "id".into(),
+            key_points: vec!["Pure Rust".into()],
+            actionable_steps: vec!["Compile".into()],
+            entities: vec!["Rust".into()],
+            ocr_text: String::new(),
+            when_useful: "Saat buat MCP".into(),
+            confidence: 0.95,
+            ..Default::default()
+        };
+        db.save_classification(1, &cls, "test-model", "{}", true).unwrap();
+
+        let mut settings = Settings::default();
+        settings.obsidian_vault_dir = vault_path.display().to_string();
+        settings.obsidian_subfolder = String::new();
+        settings.obsidian_create_entity_notes = true;
+
+        sync_vault_all(&db, &settings).unwrap();
+
+        // 1. append_personal_note writes below BM:AUTO:END and survives re-sync
+        let app_res = append_personal_note(&db, &settings, 1, "Coba pakai ini di proyek v0.4.0").unwrap();
+        assert_eq!(app_res["appended"], true);
+        let rel_note_path = app_res["path"].as_str().unwrap().to_string();
+
+        sync_vault_all(&db, &settings).unwrap();
+        let read_res = read_vault_note(&settings, &rel_note_path).unwrap();
+        let note_txt = read_res["content"].as_str().unwrap();
+        assert!(note_txt.contains("Coba pakai ini di proyek v0.4.0"));
+        assert!(note_txt.contains(AUTO_END));
+
+        // 2. read_vault_note blocks traversal & dotfiles
+        assert!(read_vault_note(&settings, "../secret.md").is_err());
+        assert!(read_vault_note(&settings, ".obsidian/graph.json").is_err());
+
+        // 3. create_vault_note allows user folders and blocks managed folders
+        let cr = create_vault_note(&settings, "Projects/Plan.md", "# Project Plan\nLangkah 1", "create").unwrap();
+        assert_eq!(cr["mode"], "create");
+        assert!(create_vault_note(&settings, "Projects/Plan.md", "duplicate", "create").is_err());
+        let ap = create_vault_note(&settings, "Projects/Plan.md", "Langkah 2", "append").unwrap();
+        assert_eq!(ap["mode"], "append");
+        let plan_read = read_vault_note(&settings, "Projects/Plan.md").unwrap();
+        assert!(plan_read["content"].as_str().unwrap().contains("Langkah 1\n\nLangkah 2"));
+
+        assert!(create_vault_note(&settings, "Items/hack.md", "x", "create").is_err());
+        assert!(create_vault_note(&settings, "Categories/hack.md", "x", "create").is_err());
+        assert!(create_vault_note(&settings, "_Dashboard.md", "x", "overwrite").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
