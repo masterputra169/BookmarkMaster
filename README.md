@@ -11,7 +11,7 @@
 [![MCP](https://img.shields.io/badge/MCP-JSON--RPC_2.0-5e6ad2)](#local-mcp-server-bookmark-master-mcpexe)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-[**Download Release v0.3.0**](https://github.com/masterputra169/BookMarkMaster/releases/latest) • [Features](#key-features) • [Quick Start](#quick-start-prebuilt-windows-release) • [AI Providers](#two-official-multimodal-ai-providers) • [MCP Setup](#local-mcp-server-bookmark-master-mcpexe) • [Build from Source](#building-from-source-windows)
+[**Download Release v0.4.0**](https://github.com/masterputra169/BookMarkMaster/releases/latest) • [Features](#key-features) • [Quick Start](#quick-start-prebuilt-windows-release) • [AI Providers](#two-official-multimodal-ai-providers) • [MCP Setup](#local-mcp-server-bookmark-master-mcpexe) • [Build from Source](#building-from-source-windows)
 
 </div>
 
@@ -33,7 +33,7 @@ Most saved social bookmarks end up forgotten in giant platform silos—broken li
 
 ## Quick Start (Prebuilt Windows Release)
 
-1. Download **`BookmarkMaster-v0.3.0-windows-x64.zip`** from the [Releases page](https://github.com/masterputra169/BookMarkMaster/releases/latest) and extract it to a folder (e.g., `D:\Apps\BookmarkMaster`).
+1. Download **`BookmarkMaster-v0.4.0-windows-x64.zip`** from the [Releases page](https://github.com/masterputra169/BookMarkMaster/releases/latest) and extract it to a folder (e.g., `D:\Apps\BookmarkMaster`).
 2. Launch **`bookmark-master.exe`**.
 3. Open **Settings → AI & Models** and configure one of the two official AI backends:
    - **OpenRouter (API Key)** — paste your `sk-or-v1-...` key (saved securely in Windows Credential Manager) and click **Test connection**, *or*
@@ -121,7 +121,20 @@ Switching providers in **Settings → AI & Models** preserves each provider's co
 | Tool | `list_categories` | All AI categories with descriptions and counts |
 | Tool | `list_bookmarks_by_category` | Paginated listing filtered by optional `category` and `source` (`tiktok`, `instagram`, `x`, `whatsapp`) |
 | Tool | `brain_stats` | Summary metrics of your Second Brain (totals, deep-extracted items, categories, sources) |
+| Tool | `read_vault_note` | Pure-Rust safe read of any Markdown/text note inside your configured Obsidian Vault |
+| Tool | `append_personal_note` | Safely appends a timestamped takeaway below `<!-- BM:AUTO:END -->` (`## Catatan Pribadi`) so syncs never overwrite it |
+| Tool | `create_vault_note` | Pure-Rust writer for new notes in user folders (`Projects/`, `Notes/`) with path-jail & managed-folder protection |
 | Resource | `bookmark://brain/overview` | JSON overview of categories, counts, and stats |
+
+### 1-Click AI Agent & Antigravity Auto-Setup
+
+Inside **Second Brain & MCP**, you can connect your AI agents without manually editing JSON files:
+
+- **Install to Antigravity (MCP + Plugin)** — merges `bookmark-master` (and optionally `@bitbonsai/mcpvault@0.15.0`) into `~/.gemini/config/mcp_config.json` without touching existing servers, and generates a live **`bookmark-master-brain`** plugin (`~/.gemini/config/plugins/bookmark-master-brain/`) dynamically populated from your active SQLite categories so Antigravity consults your bookmarks automatically on everyday prompts.
+- **Claude Code & Claude Desktop** — 1-click install into `~/.claude.json` and `%APPDATA%\Claude\claude_desktop_config.json`, plus **Copy AGENTS.md Rule** for custom workspaces.
+- **Headless CLI flags**:
+  - `bookmark-master.exe --sync-obsidian` — run a full non-destructive Obsidian Vault sync & graph preset refresh from CLI.
+  - `bookmark-master.exe --install-antigravity` — install/refresh Antigravity MCP config and the dynamic Second Brain plugin from CLI.
 
 ### Client Configuration (Antigravity, Claude Desktop, Cursor, Windsurf, Codex)
 

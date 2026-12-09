@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "bm-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bm-core",
  "chrono",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "bm-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "bm-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bm-core",
