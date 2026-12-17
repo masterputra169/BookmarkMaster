@@ -11,7 +11,11 @@
 [![MCP](https://img.shields.io/badge/MCP-JSON--RPC_2.0-5e6ad2)](#local-mcp-server-bookmark-master-mcpexe)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-[**Download Release v0.4.0**](https://github.com/masterputra169/BookMarkMaster/releases/latest) • [Features](#key-features) • [Quick Start](#quick-start-prebuilt-windows-release) • [AI Providers](#two-official-multimodal-ai-providers) • [MCP Setup](#local-mcp-server-bookmark-master-mcpexe) • [Build from Source](#building-from-source-windows)
+[**Download Release v0.4.0**](https://github.com/masterputra169/BookMarkMaster/releases/latest) • [Screenshots](#screenshots) • [Features](#key-features) • [Quick Start](#quick-start-prebuilt-windows-release) • [AI Providers](#two-official-multimodal-ai-providers) • [MCP Setup](#local-mcp-server-bookmark-master-mcpexe) • [Build from Source](#building-from-source-windows)
+
+<br />
+
+<img src="docs/screenshots/dashboard.png" alt="BookmarkMaster Dashboard Overview" width="100%" />
 
 </div>
 
@@ -28,6 +32,16 @@ Most saved social bookmarks end up forgotten in giant platform silos—broken li
   - `bookmark-master.exe` — Native GPU-accelerated desktop UI (`egui` / `eframe` with Windows 11 DWM integration).
   - `bookmark-master-mcp.exe` — Ultra-fast local stdio JSON-RPC 2.0 MCP server for Antigravity, Claude Desktop, Cursor, Windsurf, and Codex.
 - **Bilingual Desktop UI**: Instant live toggle between **English** and **Bahasa Indonesia** (`ID / EN`), plus eye-comfortable **Deep Carbon Dark Mode** and layered **Cool Mist Light Mode** ([`DESIGN.md`](DESIGN.md)).
+
+---
+
+## Screenshots
+
+| Dashboard Overview | Bookmarks Explorer & Fact-Checking |
+| :---: | :---: |
+| ![Dashboard Overview](docs/screenshots/dashboard.png) | ![Bookmarks Explorer](docs/screenshots/bookmarks.png) |
+| **Second Brain, Hybrid Search & MCP** | **Categories & Adaptive Auto-Clustering** |
+| ![Second Brain & MCP](docs/screenshots/second-brain.png) | ![Categories & Auto-Clustering](docs/screenshots/categories.png) |
 
 ---
 
@@ -91,7 +105,7 @@ Switching providers in **Settings → AI & Models** preserves each provider's co
   - `_Dashboard.md` overview
   - `Categories/<Category>.md` Map of Content (MOC) notes
   - `Entities/<Entity>.md` hub pages so Obsidian **Graph View** automatically links related bookmarks via `[[Wikilinks]]`
-  - `Items/<Bookmark>.md` with full YAML frontmatter, structured takeaways, optional copied `_Media/` embeds (`![[...]]`), and a protected `<!-- bookmarkmaster:notes -->` **Personal Notes** section that is never overwritten on re-sync.
+  - `Items/<Bookmark>.md` with full YAML frontmatter, structured takeaways, optional copied `_Media/` embeds (`![[...]]`), and a protected `<!-- BM:AUTO:END -->` (**Personal Notes**) section that is never overwritten on re-sync.
   - `_Quarantine/` segregation for quarantined bookmarks.
 
 ### 7. Smart Failure Triage & Recovery
