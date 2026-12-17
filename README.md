@@ -11,6 +11,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B_Pure_Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows_x64-0078D6?logo=windows)](https://github.com/masterputra169/BookmarkMaster/releases)
 [![MCP](https://img.shields.io/badge/MCP-JSON--RPC_2.0-5e6ad2)](#local-mcp-server-bookmark-master-mcpexe)
+[![M8ven Score](https://m8ven.ai/badge/mcp/masterputra169/bookmarkmaster)](https://m8ven.ai/mcp/masterputra169/bookmarkmaster?s=readme)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 [**Download Release v0.4.0**](https://github.com/masterputra169/BookMarkMaster/releases/latest) • [Screenshots](#screenshots) • [Features](#key-features) • [Quick Start](#quick-start-prebuilt-windows-release) • [AI Providers](#two-official-multimodal-ai-providers) • [MCP Setup](#local-mcp-server-bookmark-master-mcpexe) • [Build from Source](#building-from-source-windows)
