@@ -108,6 +108,12 @@ async fn handle_request(db: &Db, method: &str, params: &Value) -> Result<Value, 
                 {
                     "name": "search_bookmarks",
                     "description": "Search the user's Second Brain (TikTok, Instagram, X, WhatsApp bookmarks analyzed from video, image, audio, and text). Combines semantic embedding search with full-text matching over summaries, key points, actionable steps, entities, OCR text, and transcripts.",
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "destructiveHint": false,
+                        "idempotentHint": true,
+                        "openWorldHint": false
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -121,6 +127,12 @@ async fn handle_request(db: &Db, method: &str, params: &Value) -> Result<Value, 
                 {
                     "name": "get_bookmark",
                     "description": "Fetch the full Deep Knowledge record for a specific bookmark ID, including key points, actionable steps, entities, OCR text, visual/audio descriptions, transcript, original text, URL, and local media paths.",
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "destructiveHint": false,
+                        "idempotentHint": true,
+                        "openWorldHint": false
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -132,11 +144,23 @@ async fn handle_request(db: &Db, method: &str, params: &Value) -> Result<Value, 
                 {
                     "name": "list_categories",
                     "description": "List all AI-discovered categories in the user's bookmark Second Brain with descriptions and item counts.",
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "destructiveHint": false,
+                        "idempotentHint": true,
+                        "openWorldHint": false
+                    },
                     "inputSchema": { "type": "object", "properties": {} }
                 },
                 {
                     "name": "list_bookmarks_by_category",
                     "description": "List classified bookmarks inside a specific category (or recent bookmarks if category is omitted).",
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "destructiveHint": false,
+                        "idempotentHint": true,
+                        "openWorldHint": false
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -150,11 +174,23 @@ async fn handle_request(db: &Db, method: &str, params: &Value) -> Result<Value, 
                 {
                     "name": "brain_stats",
                     "description": "Get summary statistics of the BookmarkMaster Second Brain (total bookmarks, deep-extracted items, categories, sources).",
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "destructiveHint": false,
+                        "idempotentHint": true,
+                        "openWorldHint": false
+                    },
                     "inputSchema": { "type": "object", "properties": {} }
                 },
                 {
                     "name": "read_vault_note",
                     "description": "Read a Markdown or text note safely inside the user's configured Obsidian Vault (pure-Rust, no Node.js required; blocks path traversal and hidden directories).",
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "destructiveHint": false,
+                        "idempotentHint": true,
+                        "openWorldHint": false
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -166,6 +202,12 @@ async fn handle_request(db: &Db, method: &str, params: &Value) -> Result<Value, 
                 {
                     "name": "append_personal_note",
                     "description": "Safely append a timestamped personal note or takeaway below <!-- BM:AUTO:END --> on a bookmark's Obsidian Markdown note so it is never overwritten by future BookmarkMaster syncs.",
+                    "annotations": {
+                        "readOnlyHint": false,
+                        "destructiveHint": false,
+                        "idempotentHint": false,
+                        "openWorldHint": false
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -178,6 +220,12 @@ async fn handle_request(db: &Db, method: &str, params: &Value) -> Result<Value, 
                 {
                     "name": "create_vault_note",
                     "description": "Create, append to, or overwrite a Markdown note in user folders of the configured Obsidian Vault (e.g. 'Projects/' or 'Notes/'). Refuses BookmarkMaster auto-managed folders.",
+                    "annotations": {
+                        "readOnlyHint": false,
+                        "destructiveHint": true,
+                        "idempotentHint": false,
+                        "openWorldHint": false
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -455,4 +503,295 @@ fn item_to_brain_json(it: &Item, full: bool) -> Value {
         v["local_media"] = json!(it.local_media);
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use bm_core::model::{Classification, MediaKind, NewItem, Source};
+    use bm_core::settings::Settings;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TestEnv {
+        root: PathBuf,
+        db: Db,
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn setup_test_env() -> TestEnv {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "bm_mcp_test_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+
+        let db = Db::open(&root.join("bookmarks.db")).unwrap();
+        let mut settings = Settings::default();
+        settings.obsidian_vault_dir = vault_dir.display().to_string();
+        settings.obsidian_subfolder = String::new();
+        settings.embedding_space = "local-hash-v1".into();
+        db.save_settings(&settings).unwrap();
+
+        let items = vec![
+            NewItem {
+                source: Source::X,
+                source_key: "x:1001".into(),
+                url: Some("https://x.com/dev/status/1001".into()),
+                text: Some("Building a fast local MCP server in Rust with SQLite FTS5".into()),
+                author: Some("@rustdev".into()),
+                saved_at: Some(1_760_000_000),
+                media_kind: MediaKind::Text,
+                local_media: vec![],
+                collection: None,
+            },
+            NewItem {
+                source: Source::TikTok,
+                source_key: "tt:1002".into(),
+                url: Some("https://tiktok.com/@hoax/video/1002".into()),
+                text: Some("Fake miracle cure claim".into()),
+                author: Some("@hoax".into()),
+                saved_at: Some(1_760_000_100),
+                media_kind: MediaKind::Video,
+                local_media: vec![],
+                collection: None,
+            },
+        ];
+        db.insert_items(&items, None).unwrap();
+
+        let cls_ok = Classification {
+            category: "Alat AI Coding".into(),
+            is_new_category: true,
+            category_description: "Tools dan workflow AI coding".into(),
+            subcategory: "MCP".into(),
+            tags: vec!["rust".into(), "mcp".into()],
+            summary: "Panduan membuat MCP server Rust lokal dengan SQLite FTS5".into(),
+            content_type: "tutorial".into(),
+            language: "id".into(),
+            key_points: vec!["Zero runtime bloat".into()],
+            actionable_steps: vec!["cargo test".into()],
+            entities: vec!["Rust".into(), "MCP".into()],
+            ocr_text: String::new(),
+            when_useful: "Saat integrasi AI agent".into(),
+            confidence: 0.95,
+            ..Default::default()
+        };
+        let cls_hoax = Classification {
+            category: "Kesehatan".into(),
+            is_new_category: true,
+            category_description: "Klaim kesehatan".into(),
+            subcategory: "Hoaks".into(),
+            tags: vec!["hoaks".into()],
+            summary: "Klaim palsu yang dikarantina".into(),
+            content_type: "claim".into(),
+            language: "id".into(),
+            key_points: vec![],
+            actionable_steps: vec![],
+            entities: vec![],
+            ocr_text: String::new(),
+            when_useful: String::new(),
+            confidence: 0.80,
+            ..Default::default()
+        };
+        db.save_classification(1, &cls_ok, "test-model", "{}", true)
+            .unwrap();
+        db.save_classification(2, &cls_hoax, "test-model", "{}", true)
+            .unwrap();
+        db.set_quarantined(2, true);
+
+        bm_core::obsidian::sync_vault_all(&db, &settings).unwrap();
+        TestEnv { root, db }
+    }
+
+    async fn invoke_tool(db: &Db, name: &str, arguments: Value) -> Result<Value, (i32, String)> {
+        let resp = handle_request(
+            db,
+            "tools/call",
+            &json!({ "name": name, "arguments": arguments }),
+        )
+        .await?;
+        let text = resp["content"][0]["text"].as_str().unwrap_or("{}");
+        Ok(serde_json::from_str(text).unwrap())
+    }
+
+    #[tokio::test]
+    async fn tools_list_exposes_all_8_tools_with_complete_boolean_annotations() {
+        let env = setup_test_env();
+        let init = handle_request(&env.db, "initialize", &json!({})).await.unwrap();
+        assert_eq!(init["serverInfo"]["name"], SERVER_NAME);
+
+        let listed = handle_request(&env.db, "tools/list", &json!({})).await.unwrap();
+        let tools = listed["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 8);
+
+        let expected_names = [
+            "search_bookmarks",
+            "get_bookmark",
+            "list_categories",
+            "list_bookmarks_by_category",
+            "brain_stats",
+            "read_vault_note",
+            "append_personal_note",
+            "create_vault_note",
+        ];
+        for expected in expected_names {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(expected))
+                .unwrap_or_else(|| panic!("missing tool {expected}"));
+            let ann = tool["annotations"]
+                .as_object()
+                .unwrap_or_else(|| panic!("missing annotations on {expected}"));
+            for hint in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(
+                    ann.get(hint).and_then(|v| v.as_bool()).is_some(),
+                    "tool {expected} missing boolean hint {hint}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn search_bookmarks_and_get_bookmark_respect_quarantine() {
+        let env = setup_test_env();
+
+        let search = invoke_tool(
+            &env.db,
+            "search_bookmarks",
+            json!({ "query": "Rust MCP", "limit": 5 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(search["count"], 1);
+        assert_eq!(search["results"][0]["id"], 1);
+
+        let detail = invoke_tool(&env.db, "get_bookmark", json!({ "id": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(detail["id"], 1);
+        assert_eq!(detail["category"], "Alat AI Coding");
+
+        // Quarantined bookmark #2 must be rejected by get_bookmark
+        assert!(invoke_tool(&env.db, "get_bookmark", json!({ "id": 2 }))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn list_categories_list_bookmarks_by_category_and_brain_stats_work() {
+        let env = setup_test_env();
+
+        let cats = invoke_tool(&env.db, "list_categories", json!({}))
+            .await
+            .unwrap();
+        let cat_arr = cats["categories"].as_array().unwrap();
+        assert!(cat_arr.iter().any(|c| c["name"] == "Alat AI Coding"));
+
+        let by_cat = invoke_tool(
+            &env.db,
+            "list_bookmarks_by_category",
+            json!({ "category": "Alat AI Coding", "source": "x", "limit": 10 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_cat["returned"], 1);
+        assert_eq!(by_cat["items"][0]["id"], 1);
+
+        let stats = invoke_tool(&env.db, "brain_stats", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(stats["total_bookmarks"], 1);
+        assert_eq!(stats["suspicious_or_quarantined_count"], 1);
+
+        let overview = handle_request(
+            &env.db,
+            "resources/read",
+            &json!({ "uri": "bookmark://brain/overview" }),
+        )
+        .await
+        .unwrap();
+        assert!(overview["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("total_bookmarks"));
+    }
+
+    #[tokio::test]
+    async fn vault_tools_read_append_and_create_work_through_mcp() {
+        let env = setup_test_env();
+
+        let dash = invoke_tool(
+            &env.db,
+            "read_vault_note",
+            json!({ "path": "_Dashboard.md" }),
+        )
+        .await
+        .unwrap();
+        assert!(dash["content"]
+            .as_str()
+            .unwrap()
+            .contains("BookmarkMaster"));
+
+        let appended = invoke_tool(
+            &env.db,
+            "append_personal_note",
+            json!({ "id": 1, "note": "Catatan penting dari unit test MCP" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(appended["appended"], true);
+        let note_path = appended["path"].as_str().unwrap();
+        let read_back = invoke_tool(&env.db, "read_vault_note", json!({ "path": note_path }))
+            .await
+            .unwrap();
+        assert!(read_back["content"]
+            .as_str()
+            .unwrap()
+            .contains("Catatan penting dari unit test MCP"));
+
+        let created = invoke_tool(
+            &env.db,
+            "create_vault_note",
+            json!({
+                "path": "Projects/M8ven.md",
+                "content": "# M8ven Notes\nAll 8 tools tested.",
+                "mode": "create"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["path"], "Projects/M8ven.md");
+        assert_eq!(created["mode"], "create");
+
+        // Managed path must be rejected via create_vault_note
+        assert!(invoke_tool(
+            &env.db,
+            "create_vault_note",
+            json!({ "path": "_Dashboard.md", "content": "nope", "mode": "overwrite" }),
+        )
+        .await
+        .is_err());
+    }
 }
