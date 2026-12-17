@@ -7,8 +7,8 @@ version = "0.4.0"
 edition = "2021"
 license = "MIT"
 authors = ["masterputra169"]
-repository = "https://github.com/masterputra169/BookMarkMaster"
-homepage = "https://github.com/masterputra169/BookMarkMaster"
+repository = "https://github.com/masterputra169/BookmarkMaster"
+homepage = "https://github.com/masterputra169/BookmarkMaster"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process"] }
@@ -24,7 +24,7 @@ uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 base64 = "0.22"
 url = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 dirs = "5"
 
 [profile.release]

@@ -381,42 +381,8 @@ pub fn open_local_path(path: &str) -> Result<()> {
 }
 
 fn shell_execute_open(target_str: &str) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut c_void,
-                lp_operation: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show_cmd: i32,
-            ) -> isize;
-        }
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = target_str.encode_utf16().chain(std::iter::once(0)).collect();
-        let res = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                5, // SW_SHOW
-            )
-        };
-        if res <= 32 {
-            bail!("ShellExecuteW gagal membuka '{target_str}' (kode {res})");
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = target_str;
-        Ok(())
-    }
+    open::that_detached(target_str)
+        .with_context(|| format!("Gagal membuka '{target_str}' dengan aplikasi default OS"))
 }
 
 #[cfg(test)]

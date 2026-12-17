@@ -28,4 +28,5 @@ dirs.workspace = true
 anyhow = "1"
 bytes = "1"
 notify = "6"
+open = "5"
 keyring = { version = "3", features = ["windows-native"] }

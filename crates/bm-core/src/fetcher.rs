@@ -342,13 +342,18 @@ fn unpack_album_zip(zip_path: &Path, media_dir: &Path, item_id: i64, limit: usiz
         if e.is_dir() || e.size() > MAX_IMG_BYTES {
             continue;
         }
-        let Some(fname) = Path::new(e.name()).file_name().and_then(|s| s.to_str()) else {
+        let Ok(ename) = e.name() else { continue };
+        let Some(fname) = Path::new(ename.as_ref())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
             continue;
         };
-        if !matches!(MediaKind::from_path(fname), Some(MediaKind::Image)) {
+        if !matches!(MediaKind::from_path(&fname), Some(MediaKind::Image)) {
             continue;
         }
-        let dst = dest_dir.join(format!("{:02}_{}", out.len() + 1, fname));
+        let dst = dest_dir.join(format!("{:02}_{fname}", out.len() + 1));
         if let Ok(mut w) = File::create(&dst) {
             let cap = (MAX_ALBUM_TOTAL_BYTES - total_bytes).min(MAX_IMG_BYTES);
             let mut limited = e.take(cap + 1);

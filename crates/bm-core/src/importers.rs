@@ -196,7 +196,9 @@ fn import_zip(path: &Path, settings: &Settings, media_root: &Path) -> Result<Imp
     let mut names: Vec<String> = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         if let Ok(e) = archive.by_index(i) {
-            names.push(e.name().to_string());
+            if let Ok(ename) = e.name() {
+                names.push(ename.into_owned());
+            }
         }
     }
 
@@ -232,11 +234,18 @@ fn import_zip(path: &Path, settings: &Settings, media_root: &Path) -> Result<Imp
             if entry.is_dir() || entry.size() > MAX_MEDIA_FILE_BYTES {
                 continue;
             }
-            let Some(fname) = Path::new(entry.name()).file_name().and_then(|s| s.to_str()) else {
+            let Ok(ename) = entry.name() else {
                 continue;
             };
-            if MediaKind::from_path(fname).is_some() {
-                let dest = extract_dir.join(sanitize_basename(fname));
+            let Some(fname) = Path::new(ename.as_ref())
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if MediaKind::from_path(&fname).is_some() {
+                let dest = extract_dir.join(sanitize_basename(&fname));
                 if !dest.exists() {
                     if let Ok(mut out) = File::create(&dest) {
                         let remaining = (MAX_ZIP_MEDIA_TOTAL_BYTES - total_extracted).min(MAX_MEDIA_FILE_BYTES);

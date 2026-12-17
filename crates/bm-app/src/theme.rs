@@ -14,70 +14,10 @@ use egui::{
 };
 
 // ============================================================================
-// Windows 11 Seamless DWM Titlebar Integration
+// Native Window Chrome (handled safely by eframe / winit dark & light theme)
 // ============================================================================
 
-#[cfg(windows)]
-mod win_dwm {
-    use egui::Color32;
-    use std::ffi::c_void;
-
-    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
-    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWA_BORDER_COLOR: u32 = 34;
-    const DWMWA_CAPTION_COLOR: u32 = 35;
-    const DWMWA_TEXT_COLOR: u32 = 36;
-    const DWMWCP_ROUND: u32 = 2;
-
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: *mut c_void,
-            dw_attribute: u32,
-            pv_attribute: *const c_void,
-            cb_attribute: u32,
-        ) -> i32;
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetActiveWindow() -> *mut c_void;
-    }
-
-    fn colorref(c: Color32) -> u32 {
-        (c.r() as u32) | ((c.g() as u32) << 8) | ((c.b() as u32) << 16)
-    }
-
-    pub fn sync_titlebar(dark: bool, caption: Color32, text: Color32, border: Color32) {
-        unsafe {
-            let hwnd = GetActiveWindow();
-            if hwnd.is_null() {
-                return;
-            }
-            let dark_val: u32 = if dark { 1 } else { 0 };
-            let transitions_disabled: u32 = 0;
-            let corner_pref: u32 = DWMWCP_ROUND;
-            let cap_val = colorref(caption);
-            let txt_val = colorref(text);
-            let brd_val = colorref(border);
-
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (&transitions_disabled as *const u32).cast(), 4);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&corner_pref as *const u32).cast(), 4);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark_val as *const u32).cast(), 4);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&cap_val as *const u32).cast(), 4);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, (&txt_val as *const u32).cast(), 4);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&brd_val as *const u32).cast(), 4);
-        }
-    }
-}
-
-pub fn sync_window_chrome(p: &Palette) {
-    #[cfg(windows)]
-    win_dwm::sync_titlebar(p.dark, p.sidebar, p.text, p.border);
-    #[cfg(not(windows))]
-    let _ = p;
-}
+pub fn sync_window_chrome(_p: &Palette) {}
 
 // ============================================================================
 // Typography (Segoe UI Regular + Semibold)
