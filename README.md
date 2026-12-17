@@ -190,6 +190,7 @@ BookMark Master/
 ├── build-env.bat              # Windows MSVC / CMake build helper
 ├── DESIGN.md                  # Precision Software Craft UI design system tokens
 ├── SECURITY.md                # Local-first security architecture & disclosure policy
+├── PRIVACY.md                 # Local-first privacy policy (MCP directory compliant)
 ├── LICENSE                    # MIT License
 └── crates/
     ├── mv-engine/             # Pure-Rust media extraction & download engine (vendored MediaVault v0.7.0)
@@ -255,6 +256,7 @@ $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
 - Bug reports and pull requests are welcome! Please run `.\build-env.bat check --workspace` and `.\build-env.bat test --workspace --exclude mv-engine` before submitting changes.
 - UI contributions should follow the color, typography, and layout tokens documented in [`DESIGN.md`](DESIGN.md).
 - To report security vulnerabilities privately, see [`SECURITY.md`](SECURITY.md).
+- For details on local-first data handling and MCP directory compliance, see [`PRIVACY.md`](PRIVACY.md).
 
 ---
 
