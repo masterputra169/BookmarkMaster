@@ -6,8 +6,10 @@
 
 **Local-first, 100% Pure-Rust Windows desktop app & stdio MCP server that turns TikTok, Instagram, X, and WhatsApp bookmarks into a multimodal AI Second Brain — with real-time hoax fact-checking and Obsidian Graph View sync.**
 
+[![GitHub Release](https://img.shields.io/github/v/release/masterputra169/BookmarkMaster?label=Release&color=5e6ad2)](https://github.com/masterputra169/BookmarkMaster/releases/latest)
+[![GitHub Downloads](https://img.shields.io/github/downloads/masterputra169/BookmarkMaster/total?label=Downloads&color=22c55e)](https://github.com/masterputra169/BookmarkMaster/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B_Pure_Rust-orange?logo=rust)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/Platform-Windows_x64-0078D6?logo=windows)](https://github.com/masterputra169/BookMarkMaster/releases)
+[![Platform](https://img.shields.io/badge/Platform-Windows_x64-0078D6?logo=windows)](https://github.com/masterputra169/BookmarkMaster/releases)
 [![MCP](https://img.shields.io/badge/MCP-JSON--RPC_2.0-5e6ad2)](#local-mcp-server-bookmark-master-mcpexe)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
