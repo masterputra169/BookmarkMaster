@@ -8,7 +8,7 @@ edition = "2021"
 license = "MIT"
 authors = ["masterputra169"]
 repository = "https://github.com/masterputra169/BookmarkMaster"
-homepage = "https://github.com/masterputra169/BookmarkMaster"
+homepage = "https://masterputra.tech/work/bookmarkmaster/"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process"] }
